@@ -166,3 +166,14 @@ func TestInitFindsBuiltPrograms(t *testing.T) {
 		}
 	}
 }
+
+func TestInitLibraryWithoutProgram(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/x"), 0o644)
+	os.WriteFile(filepath.Join(dir, "x.go"), []byte("package x"), 0o644)
+	stack, err := Init(dir, "x", KindLibrary)
+	p, lerr := Load(dir)
+	if err != nil || lerr != nil || stack != "go" || len(p.Files) != 0 || len(p.Registry) != 1 {
+		t.Errorf("%q %+v %v %v", stack, p, err, lerr)
+	}
+}

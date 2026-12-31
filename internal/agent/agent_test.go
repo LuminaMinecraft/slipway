@@ -579,3 +579,19 @@ func TestOnlyVersionIsNeverGivenUp(t *testing.T) {
 	f.start(c, nil)
 	f.serves("1")
 }
+
+func TestConfigFromEnvironment(t *testing.T) {
+	_, pub, _ := release.NewKey()
+	t.Setenv("MY_KEY", pub)
+	t.Setenv("MY_PORT", "8123")
+	path := filepath.Join(t.TempDir(), "c.json")
+	os.WriteFile(path, []byte(`{"dir":"x","store":"dir:/x","keys":["${MY_KEY}"],"service":{"app":"web"},"listen":{"PORT":":${MY_PORT}"}}`), 0o644)
+	c, err := LoadConfig(path)
+	if err != nil || c.Listen["PORT"] != ":8123" {
+		t.Errorf("%+v %v", c, err)
+	}
+	os.WriteFile(path, []byte(`{"dir":"x","store":"${NOT_SET}","keys":["${MY_KEY}"],"service":{"app":"web"}}`), 0o644)
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "NOT_SET") {
+		t.Errorf("a missing variable went unnoticed: %v", err)
+	}
+}

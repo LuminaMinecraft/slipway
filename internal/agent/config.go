@@ -72,10 +72,39 @@ func LoadConfig(path string) (*Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if err := c.prepare(); err != nil {
+	if err := errors.Join(c.expand(), c.prepare()); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &c, nil
+}
+
+// expand fills in ${NAME} from the environment, so that a panel or a container platform can set
+// these values. run and env are expanded later, when the app's own variables are known.
+func (c *Config) expand() error {
+	env := map[string]string{}
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		env[k] = v
+	}
+	fields := []*string{&c.Dir, &c.Data, &c.Store}
+	for i := range c.Keys {
+		fields = append(fields, &c.Keys[i])
+	}
+	for _, f := range c.follows() {
+		fields = append(fields, &f.App, &f.Channel, &f.Store, &f.Pin, &f.To)
+	}
+	var err error
+	for _, f := range fields {
+		if *f, err = expand(*f, env); err != nil {
+			return err
+		}
+	}
+	for name, addr := range c.Listen {
+		if c.Listen[name], err = expand(addr, env); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Config) prepare() (err error) {

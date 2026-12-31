@@ -32,7 +32,7 @@ it everywhere.
 |---|---|---|
 | `service` | APIs, bots, workers, game servers | live if the server config has `listen` and the app is not `exclusive`; otherwise on the next restart, or right away with `"apply": "auto"` |
 | `plugin` | files another program loads, such as Minecraft plugins | on the host's next restart, or right away with `"apply": "auto"` |
-| `library` | npm, crates.io, PyPI, Maven, Go modules | published to that registry; no server part |
+| `library` | npm, crates.io, PyPI, Maven, Go modules | published to that registry; no server part. For Rust, set the version in `Cargo.toml` first; for Gradle, do not fix one in `build.gradle` |
 
 `init` recognises Go, Rust, Node, Bun, Python, Java, Kotlin, CMake and Make, and writes plain
 commands into `slipway.json` for you to adjust. Anything else works the same way: write the build
@@ -65,7 +65,7 @@ command yourself.
 | Host | How |
 |---|---|
 | Linux server | [`deploy/slipway.service`](deploy/slipway.service) with [`deploy/web.json`](deploy/web.json) |
-| Pterodactyl / Pelican | Put `slipway` in the server folder and set the startup command to `./slipway run -config minecraft.json` ([example](deploy/minecraft.json)). Console and stop button pass through. |
+| Pterodactyl / Pelican | New Velocity server: import [this egg](deploy/pterodactyl-egg.json). Existing server of any kind: put `slipway` in its folder and set the startup command to `./slipway run -config minecraft.json` ([example](deploy/minecraft.json)). Console and stop button pass through. |
 | Docker | slipway as entrypoint: [`deploy/Dockerfile.self-updating`](deploy/Dockerfile.self-updating) |
 | Kubernetes | Bake verified files into an image with [`deploy/Dockerfile.fixed`](deploy/Dockerfile.fixed) and let the Deployment roll out. Do not run `slipway run` there; Kubernetes already does that job. |
 
@@ -114,6 +114,8 @@ pack and publish `1.1.0`, and watch it switch. `slipway status`, `rollback` and
 4. Copy [`deploy/release.yml`](deploy/release.yml) into your project.
 
 ## Server configuration
+
+`${NAME}` is replaced by that environment variable, which is handy for panels and containers.
 
 | Key | Meaning | Default |
 |---|---|---|

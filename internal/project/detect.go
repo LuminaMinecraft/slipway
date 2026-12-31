@@ -41,7 +41,8 @@ func Detect(dir, app string) (stack string, p Project) {
 	case has("go.mod", "go.work"):
 		pkg := pick(findDirs(dir, func(d string) bool { return isGoMain(d) }), app)
 		if pkg == "" {
-			break
+			p.hint = "found no Go program to build; set build, files and run.command"
+			pkg = "."
 		}
 		if pkg != "." {
 			pkg = "./" + pkg
@@ -57,7 +58,7 @@ func Detect(dir, app string) (stack string, p Project) {
 				return err == nil && strings.Contains(slurp(filepath.Join(d, "Cargo.toml")), "[package]")
 			}), app)
 			if crate == "" {
-				break
+				p.hint, crate = "found no Rust program to build; set build, files and run.command", "."
 			}
 		}
 		name, build := app, "cargo build --release --locked"
@@ -246,10 +247,17 @@ var registries = map[string][]string{
 		`npm version "$VERSION" --no-git-tag-version --allow-same-version`,
 		`npm publish --tag "$([ "$CHANNEL" = stable ] && echo latest || echo "$CHANNEL")"`,
 	},
-	"rust":   {"cargo publish --locked"},
-	"python": {"rm -rf dist && python3 -m build", "python3 -m twine upload --non-interactive dist/*"},
-	"java":   {`./gradlew publish -Pversion="$VERSION"`},
-	"go":     {`git ls-remote --exit-code origin "refs/tags/v$VERSION"  # a pushed tag is the release`},
+	"rust": {
+		// Cargo publishes the version in Cargo.toml, whatever the tag says.
+		`cargo metadata --no-deps --format-version 1 | grep -q "\"version\":\"$VERSION\"" || { echo "set version = \"$VERSION\" in Cargo.toml and Cargo.lock first"; exit 1; }`,
+		"cargo publish --locked",
+	},
+	"python": {
+		`sed -i.bak '/^\[project\]/,/^\[/s/^version *=.*/version = "'"$VERSION"'"/' pyproject.toml && rm pyproject.toml.bak`,
+		"rm -rf dist && python3 -m build", "python3 -m twine upload --non-interactive dist/*",
+	},
+	"java": {`./gradlew publish -Pversion="$VERSION"`},
+	"go":   {`git ls-remote --exit-code origin "refs/tags/v$VERSION"  # a pushed tag is the release`},
 }
 
 // Kinds of project that Init can write.
