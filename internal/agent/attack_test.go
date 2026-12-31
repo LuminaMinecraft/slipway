@@ -216,14 +216,14 @@ func TestForeignFilesSurvive(t *testing.T) {
 	}
 	mine := filepath.Join(c.Data, "a.jar") // appears after the check, before the restart
 	os.WriteFile(mine, []byte("mine"), 0o644)
-	if err := c.syncPlugins(map[string]Installed{"p": in}); err == nil {
+	if err := c.syncPlugins(map[string]Installed{"p": in}, t.Logf); err == nil {
 		t.Error("no conflict was reported")
 	}
 	if b, _ := os.ReadFile(mine); string(b) != "mine" {
 		t.Errorf("a file slipway does not own became %q", b)
 	}
 	os.Remove(mine)
-	if err := c.syncPlugins(map[string]Installed{"p": in}); err != nil {
+	if err := c.syncPlugins(map[string]Installed{"p": in}, t.Logf); err != nil {
 		t.Errorf("after tidying up: %v", err)
 	}
 }
@@ -374,4 +374,62 @@ func TestFlushTree(t *testing.T) {
 	if err := flush([]string{filepath.Join(dir, "missing")}); err == nil {
 		t.Error("a failed flush was not reported")
 	}
+}
+
+func TestServerChangesToPluginFilesSurvive(t *testing.T) {
+	t.Parallel()
+	c := script(t, "", release.Ready{}).cfg
+	version := func(id string, files map[string]string) {
+		t.Helper()
+		in := Installed{App: "p", Version: id, ID: id}
+		for name, body := range files {
+			put(t, c, in, name, body)
+		}
+		if err := c.syncPlugins(map[string]Installed{"p": in}, t.Logf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	is := func(name, want string) {
+		t.Helper()
+		if b, _ := os.ReadFile(filepath.Join(c.Data, name)); string(b) != want {
+			t.Errorf("%s is %q, want %q", name, b, want)
+		}
+	}
+	edit := func(name, body string) { os.WriteFile(filepath.Join(c.Data, name), []byte(body), 0o644) }
+
+	version("1", map[string]string{"p.jar": "jar\x001", "same.yml": "a: 1", "both.yml": "b: 1", "untouched.yml": "c: 1", "gone.yml": "d: 1"})
+	edit("p.jar", "patched\x00")
+	edit("same.yml", "a: mine")
+	edit("both.yml", "b: mine")
+	edit("gone.yml", "d: mine")
+	version("2", map[string]string{"p.jar": "jar\x002", "same.yml": "a: 1", "both.yml": "b: 2", "untouched.yml": "c: 2"})
+	is("p.jar", "jar\x002")
+	is("p.jar.slipway-old", "patched\x00")
+	is("same.yml", "a: mine")
+	is("both.yml", "b: mine")
+	is("both.yml.slipway-new", "b: 2")
+	is("untouched.yml", "c: 2")
+	is("gone.yml", "")
+	is("gone.yml.slipway-old", "d: mine")
+
+	version("2", map[string]string{}) // a plain restart changes nothing
+	version("3", map[string]string{"p.jar": "jar\x002", "same.yml": "a: 1", "both.yml": "b: 2", "untouched.yml": "c: 3"})
+	is("both.yml", "b: mine")
+	is("same.yml", "a: mine")
+	is("untouched.yml", "c: 3")
+}
+
+func TestLockSurvivesAShortOverlap(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	old, err := lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(300*time.Millisecond, func() { old.Close() })
+	lk, err := lock(dir)
+	if err != nil {
+		t.Fatal("a quick restart was refused:", err)
+	}
+	lk.Close()
 }

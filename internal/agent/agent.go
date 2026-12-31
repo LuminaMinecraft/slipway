@@ -377,7 +377,7 @@ func (a *agent) cover(live bool) (stop func()) {
 
 func (a *agent) start(set map[string]Installed, live bool) (*instance, error) {
 	if !live {
-		if err := a.cfg.syncPlugins(set); err != nil {
+		if err := a.cfg.syncPlugins(set, a.log.Printf); err != nil {
 			return nil, fmt.Errorf("plugins: %w", err)
 		}
 	}

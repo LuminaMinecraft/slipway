@@ -3,7 +3,9 @@ package project
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -66,6 +68,13 @@ func Detect(dir, app string) (stack string, p Project) {
 		if crate != "." {
 			build += " -p " + name
 		}
+		if bins := rustBins(read(filepath.Join(crate, "Cargo.toml"))); len(bins) > 0 {
+			if b := pick(bins, app); b != "" {
+				name = b
+			} else if !contains(bins, name) {
+				p.hint = "this crate builds several programs (" + strings.Join(bins, ", ") + "); choose one in files and run.command"
+			}
+		}
 		binary("target/release/"+name, build)
 		return "rust", p
 
@@ -75,8 +84,40 @@ func Detect(dir, app string) (stack string, p Project) {
 			Module  string            `json:"module"`
 			Scripts map[string]string `json:"scripts"`
 			Deps    map[string]string `json:"dependencies"`
+			Spaces  json.RawMessage   `json:"workspaces"`
 		}
 		_ = json.Unmarshal([]byte(read("package.json")), &pkg)
+		// In a workspace without a program of its own, the program is one of the members.
+		var members []string
+		member := ""
+		if pkg.Spaces != nil || has("pnpm-workspace.yaml") {
+			members = findDirs(dir, func(d string) bool {
+				_, err := os.Stat(filepath.Join(d, "package.json"))
+				return err == nil && d != dir
+			})
+			if pkg.Main == "" && pkg.Module == "" && !startRe.MatchString(pkg.Scripts["start"]) {
+				member = pick(findDirs(dir, func(d string) bool {
+					raw := slurp(filepath.Join(d, "package.json"))
+					var m struct {
+						Scripts map[string]string `json:"scripts"`
+					}
+					_ = json.Unmarshal([]byte(raw), &m)
+					return d != dir && startRe.MatchString(m.Scripts["start"])
+				}), app)
+				if member != "" {
+					all := pkg.Scripts["build"]
+					pkg.Scripts = nil
+					_ = json.Unmarshal([]byte(read(filepath.Join(member, "package.json"))), &pkg)
+					memberBuild := pkg.Scripts["build"] != ""
+					delete(pkg.Scripts, "build")
+					if all != "" {
+						pkg.Scripts["build"] = all
+					} else if memberBuild {
+						pkg.Scripts["build:member"] = "yes"
+					}
+				}
+			}
+		}
 		// "start" is what people really run; "main" is often left over from npm init.
 		entry := ""
 		if m := startRe.FindStringSubmatch(pkg.Scripts["start"]); m != nil {
@@ -109,21 +150,39 @@ func Detect(dir, app string) (stack string, p Project) {
 		}
 		if pkg.Scripts["build"] != "" {
 			p.Build = append(p.Build, "npm run build")
+		} else if pkg.Scripts["build:member"] != "" {
+			p.Build = append(p.Build, "(cd "+member+" && npm run build)")
 		}
 		p.Files = []bundle.File{{From: "package.json"}}
-		if len(pkg.Deps) > 0 {
+		if len(pkg.Deps) > 0 || len(members) > 0 {
 			if has("package-lock.json") {
 				p.Build = append(p.Build, "npm prune --omit=dev")
 			}
 			p.Files = append(p.Files, bundle.File{From: "node_modules"})
 		}
 		entry = filepath.ToSlash(filepath.Clean(entry))
-		if top, _, nested := strings.Cut(entry, "/"); nested {
+		if len(members) > 0 {
+			// Members use each other through links in node_modules, so all of them must come along.
+			tops := map[string]bool{}
+			for _, m := range members {
+				if top, _, _ := strings.Cut(m, "/"); !tops[top] {
+					tops[top] = true
+					p.Files = append(p.Files, bundle.File{From: top})
+				}
+			}
+			entry = path.Join(member, entry)
+			if top, _, _ := strings.Cut(entry, "/"); !tops[top] {
+				p.Files = append(p.Files, bundle.File{From: top})
+			}
+		} else if top, _, nested := strings.Cut(entry, "/"); nested {
 			p.Files = append(p.Files, bundle.File{From: top})
 		} else {
 			p.Files = append(p.Files, bundle.File{From: entry})
 		}
 		p.Run.Command = []string{"node", entry}
+		if _, err := os.Stat(filepath.Join(dir, entry)); err != nil && len(p.Build) == 0 {
+			p.hint = "found no program to start; set files and run.command"
+		}
 		return "node", p
 
 	case has("pyproject.toml", "requirements.txt"):
@@ -162,7 +221,15 @@ func Detect(dir, app string) (stack string, p Project) {
 		return stack, p
 
 	case has("CMakeLists.txt"):
-		binary("build/"+app, "cmake -B build -DCMAKE_BUILD_TYPE=Release", "cmake --build build --parallel")
+		out := "build/" + app
+		if found := cmakePrograms(dir); len(found) > 0 {
+			if b := pick(found, app); b != "" {
+				out = "build/" + b
+			} else if !contains(found, app) {
+				p.hint = "CMake builds several programs (" + strings.Join(found, ", ") + "); choose one in files and run.command"
+			}
+		}
+		binary(out, "cmake -B build -DCMAKE_BUILD_TYPE=Release", "cmake --build build --parallel")
 		return "c/c++ (cmake)", p
 
 	case has("Makefile", "makefile"):
@@ -211,6 +278,9 @@ func Init(dir, app, kind string) (string, error) {
 	default:
 		return "", errors.New("kind must be service, plugin or library")
 	}
+	if p.hint != "" && len(p.Files) > 0 {
+		fmt.Fprintln(os.Stderr, "note:", p.hint)
+	}
 	if err := p.validate(); err != nil {
 		return "", err
 	}
@@ -228,6 +298,50 @@ func Init(dir, app, kind string) (string, error) {
 
 // startRe finds the script in a plain start command such as "node dist/server.js".
 var startRe = regexp.MustCompile(`^(?:node|bun|bun run)\s+(?:--\S+\s+)*([\w./-]+\.[cm]?[jt]sx?)\s*$`)
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	binRe     = regexp.MustCompile(`(?m)^\s*\[\[bin\]\]\s*$`)
+	tomlName  = regexp.MustCompile(`(?m)^\s*name\s*=\s*"([^"]+)"`)
+	cmakeExe  = regexp.MustCompile(`(?im)^\s*add_executable\s*\(\s*([\w.+-]+|\$\{PROJECT_NAME\})\s+(\w*)`)
+	cmakeName = regexp.MustCompile(`(?im)^\s*project\s*\(\s*([\w.+-]+)`)
+)
+
+// rustBins lists the programs that a Cargo.toml names itself.
+func rustBins(toml string) (out []string) {
+	for i, part := range binRe.Split(toml, -1) {
+		part, _, _ = strings.Cut(part, "\n[")
+		if m := tomlName.FindStringSubmatch(part); i > 0 && m != nil {
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
+// cmakePrograms lists where CMake puts its programs, relative to the build folder.
+func cmakePrograms(root string) (out []string) {
+	project := ""
+	if m := cmakeName.FindStringSubmatch(slurp(filepath.Join(root, "CMakeLists.txt"))); m != nil {
+		project = m[1]
+	}
+	for _, d := range findDirs(root, func(d string) bool { _, err := os.Stat(filepath.Join(d, "CMakeLists.txt")); return err == nil }) {
+		for _, m := range cmakeExe.FindAllStringSubmatch(slurp(filepath.Join(root, d, "CMakeLists.txt")), -1) {
+			name := strings.ReplaceAll(m[1], "${PROJECT_NAME}", project)
+			if m[2] != "IMPORTED" && m[2] != "ALIAS" && name != "" {
+				out = append(out, path.Join(d, name))
+			}
+		}
+	}
+	return out
+}
 
 func slurp(path string) string { b, _ := os.ReadFile(path); return string(b) }
 

@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +19,10 @@ import (
 type ownedFile struct {
 	App string `json:"app"`
 	ID  string `json:"id"`
+	Sum string `json:"sum,omitempty"` // of the file as released, to notice changes made here
 }
+
+func (o ownedFile) same(b ownedFile) bool { return o.App == b.App && o.ID == b.ID }
 
 func (c *Config) ownedPath() string { return filepath.Join(c.Dir, "plugins.json") }
 
@@ -75,7 +81,7 @@ func (c *Config) checkConflicts(in Installed, to string) error {
 
 // syncPlugins makes the data directory match set. It runs only while the host program is
 // stopped. Files of the previous version go away, so Shop-1.jar never stays beside Shop-2.jar.
-func (c *Config) syncPlugins(set map[string]Installed) error {
+func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)) error {
 	if len(c.Plugins) == 0 {
 		return nil
 	}
@@ -98,7 +104,7 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 		if !c.intact(in) { // its files in the data directory are still good
 			found := false
 			for path, o := range owned {
-				if o == (ownedFile{p.App, in.ID}) {
+				if o.same(ownedFile{App: p.App, ID: in.ID}) {
 					next[path], found = o, true
 				}
 			}
@@ -121,14 +127,14 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 					return &conflictError{filepath.Join(c.Data, path)}
 				}
 			}
-			next[path], src[path] = ownedFile{p.App, in.ID}, from
+			next[path], src[path] = ownedFile{App: p.App, ID: in.ID}, from
 		}
 	}
 	// Claim everything first, so a crash halfway never leaves a file nobody owns.
 	all := map[string]ownedFile{}
 	for path, o := range owned {
-		all[path] = ownedFile{App: o.App}
-		if next[path] == o {
+		all[path] = ownedFile{App: o.App, Sum: o.Sum}
+		if next[path].same(o) {
 			all[path] = o
 		}
 	}
@@ -141,17 +147,57 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 		return err
 	}
 	for path := range all {
-		if _, ok := next[path]; !ok {
-			if err := root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
+		if _, ok := next[path]; ok {
+			continue
+		}
+		var err error
+		if now, _, herr := sumFile(root.FS(), path); herr == nil && all[path].Sum != "" && now != all[path].Sum {
+			note("%s was changed on this server and is no longer part of a release; it is now %s.slipway-old", path, path)
+			err = root.Rename(path, path+".slipway-old")
+		} else {
+			err = root.Remove(path)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	for path, o := range next {
-		if _, err := root.Lstat(path); err == nil && all[path] == o || src[path] == "" {
+		if src[path] == "" {
 			continue
 		}
-		if err := place(root, src[path], path); err != nil {
+		now, text, err := sumFile(root.FS(), path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil && all[path].same(o) {
+			next[path] = all[path]
+			continue
+		}
+		released, _, err := sumFile(os.DirFS(filepath.Dir(src[path])), filepath.Base(src[path]))
+		if err != nil {
+			return err
+		}
+		o.Sum = released
+		next[path] = o
+		// Three versions meet here: the one released before, the one on this server, and the new
+		// one. Changes made on the server are never thrown away.
+		before, to := all[path].Sum, path
+		switch {
+		case now == released:
+			continue
+		case now == "" || before == "" || now == before: // missing, or not changed here
+		case released == before: // changed here, but not by the new release
+			continue
+		case text: // such as a config file: the server's version stays in use
+			to = path + ".slipway-new"
+			note("%s was changed on this server and stays as it is; the new version is %s", path, to)
+		default: // such as a jar: an old one would break the update
+			note("%s was changed on this server and is replaced; the old one is %s.slipway-old", path, path)
+			if err := root.Rename(path, path+".slipway-old"); err != nil {
+				return err
+			}
+		}
+		if err := place(root, src[path], to); err != nil {
 			return err
 		}
 	}
@@ -163,7 +209,9 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 			continue
 		}
 		full := filepath.Join(c.Data, path)
-		written = append(written, full)
+		if _, err := os.Stat(full); err == nil {
+			written = append(written, full)
+		}
 		folders[filepath.Dir(full)] = true
 	}
 	for dir := range folders {
@@ -173,6 +221,24 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 		return err
 	}
 	return writeJSON(c.ownedPath(), next)
+}
+
+// sumFile hashes a file and tells whether it looks like text.
+func sumFile(fsys fs.FS, path string) (sum string, text bool, err error) {
+	f, err := fsys.Open(filepath.ToSlash(path))
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	head := make([]byte, 8000)
+	n, err := io.ReadFull(f, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", false, err
+	}
+	h := sha256.New()
+	h.Write(head[:n])
+	_, err = io.Copy(h, f)
+	return hex.EncodeToString(h.Sum(nil)), !bytes.Contains(head[:n], []byte{0}), err
 }
 
 func place(root *os.Root, src, dst string) error {

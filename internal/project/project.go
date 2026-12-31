@@ -38,6 +38,8 @@ type Project struct {
 	// OldKeys are public keys used before the current signing key. They are only needed while
 	// rotating, to read what is already in the store.
 	OldKeys []string `json:"oldKeys,omitempty"`
+
+	hint string // what Init could not work out
 }
 
 // Signer signs new documents and knows which keys to accept when reading existing ones.
@@ -177,7 +179,9 @@ func (p *Project) Pack(ctx context.Context, dir, version, target, out string, bu
 	if err != nil {
 		return "", err
 	}
-	unpacked, err := bundle.Pack(f, dir, p.Files)
+	unpacked, err := bundle.Pack(f, dir, p.Files, func(left string) {
+		fmt.Fprintf(os.Stderr, "note: %s may hold secrets and is left out; to ship it anyway, name it in files\n", left)
+	})
 	if err := errors.Join(err, f.Close()); err != nil {
 		os.Remove(path)
 		return "", err

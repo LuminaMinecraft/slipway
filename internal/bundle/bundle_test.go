@@ -17,11 +17,11 @@ func TestRoundTrip(t *testing.T) {
 	os.WriteFile(filepath.Join(src, "app-1.jar"), []byte("jar"), 0o600)
 	files := []File{{From: "node_modules"}, {From: "app-*.jar", To: "app.jar"}}
 	var a, b bytes.Buffer
-	n, err := Pack(&a, src, files)
+	n, err := Pack(&a, src, files, func(string) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Pack(&b, src, files); err != nil || !bytes.Equal(a.Bytes(), b.Bytes()) {
+	if _, err := Pack(&b, src, files, func(string) {}); err != nil || !bytes.Equal(a.Bytes(), b.Bytes()) {
 		t.Fatal("packing twice gave different bytes", err)
 	}
 	if err := Unpack(bytes.NewReader(a.Bytes()), dst, n); err != nil {
@@ -65,5 +65,30 @@ func TestUnpackStaysInside(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(parent, "evil")); err == nil {
 			t.Errorf("%s wrote outside the release", name)
 		}
+	}
+}
+
+func TestSecretsAreLeftOut(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	for _, f := range []string{"src/app.js", "src/.env", "src/.env.production", "src/.env.example", "src/.git/config", "node_modules/x/.env", ".npmrc", "keep/.env"} {
+		os.MkdirAll(filepath.Dir(filepath.Join(src, f)), 0o755)
+		os.WriteFile(filepath.Join(src, f), []byte("x"), 0o644)
+	}
+	var buf bytes.Buffer
+	var left []string
+	n, err := Pack(&buf, src, []File{{From: "src"}, {From: "node_modules"}, {From: ".n*"}, {From: "keep/.env"}}, func(s string) { left = append(left, s) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Unpack(&buf, dst, n); err != nil {
+		t.Fatal(err)
+	}
+	for f, want := range map[string]bool{"src/app.js": true, "src/.env.example": true, "node_modules/x/.env": true, "keep/.env": true, "src/.env": false, "src/.env.production": false, "src/.git/config": false, ".npmrc": false} {
+		if _, err := os.Stat(filepath.Join(dst, f)); (err == nil) != want {
+			t.Errorf("%s packed: %v, want %v", f, err == nil, want)
+		}
+	}
+	if len(left) != 3 {
+		t.Errorf("reported %q", left)
 	}
 }

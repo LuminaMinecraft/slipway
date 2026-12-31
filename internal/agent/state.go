@@ -162,7 +162,14 @@ func lock(dir string) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return tryLock(dir, os.O_CREATE)
+	// Wait a moment before giving up. A process that is just being started briefly holds copies
+	// of all locks, so one can outlive its owner by an instant.
+	for end := time.Now().Add(time.Second); ; time.Sleep(20 * time.Millisecond) {
+		f, err := tryLock(dir, os.O_CREATE)
+		if !errors.Is(err, ErrLocked) || time.Now().After(end) {
+			return f, err
+		}
+	}
 }
 
 // inUse reports whether a slipway is running, without creating anything.

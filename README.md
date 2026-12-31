@@ -55,6 +55,8 @@ command yourself.
   with no port should use `log`.
 - `run.exclusive: true` means two copies must never run at once. **Set it for anything that owns a
   world, a SQLite file or a bot login.**
+- `.env`, `.npmrc`, private keys and `.git` are left out of releases, with a note, unless you name
+  them exactly in `files`.
 - `run.stop` sets the signal, or a console line such as `"stdin": "stop"`.
 - `${RELEASE_DIR}`, `${DATA_DIR}` and any variable set on the server can be used in commands.
 
@@ -127,6 +129,10 @@ pack and publish `1.1.0`, and watch it switch. `slipway status`, `rollback` and
 | `restart` | `on-failure`, `always` or `never` | `on-failure` |
 | `env` | variables for the app | |
 | `proxyProtocol` | pass on the visitor's address | `false` |
+
+A plugin release may contain config files too. If you changed one on the server and an update
+changes it as well, yours stays and the new one is saved beside it as `config.yml.slipway-new`.
+Changed jars and other binary files are replaced, and yours is kept as `.slipway-old`.
 
 ## Limits worth knowing
 
