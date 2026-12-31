@@ -95,6 +95,18 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 		if !ok {
 			continue
 		}
+		if !c.intact(in) { // its files in the data directory are still good
+			found := false
+			for path, o := range owned {
+				if o == (ownedFile{p.App, in.ID}) {
+					next[path], found = o, true
+				}
+			}
+			if !found {
+				return fmt.Errorf("the files of %s %s are missing", p.App, in.Version)
+			}
+			continue
+		}
 		files, err := c.pluginFiles(in, p.To)
 		if err != nil {
 			return err
@@ -136,7 +148,7 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 		}
 	}
 	for path, o := range next {
-		if _, err := root.Lstat(path); err == nil && all[path] == o {
+		if _, err := root.Lstat(path); err == nil && all[path] == o || src[path] == "" {
 			continue
 		}
 		if err := place(root, src[path], path); err != nil {
@@ -147,6 +159,9 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 	var written []string
 	folders := map[string]bool{}
 	for path := range next {
+		if src[path] == "" {
+			continue
+		}
 		full := filepath.Join(c.Data, path)
 		written = append(written, full)
 		folders[filepath.Dir(full)] = true

@@ -55,13 +55,22 @@ func Run(ctx context.Context, cfg *Config, stdin io.Reader, out io.Writer) (int,
 	if err := os.MkdirAll(cfg.Data, 0o755); err != nil {
 		return 1, err
 	}
-	st, err := LoadState(cfg.Dir)
-	if err != nil {
-		return 1, err
+	st, damaged := LoadState(cfg.Dir)
+	if errors.Is(damaged, os.ErrPermission) {
+		return 1, damaged
+	}
+	if damaged != nil {
+		// Starting over loses the way back and the list of blocked versions, but the app runs.
+		_ = os.Rename(statePath(cfg.Dir), statePath(cfg.Dir)+".damaged")
+		st = &State{Apps: map[string]*AppState{}}
 	}
 	a := &agent{
 		cfg: cfg, st: st, out: out, proxies: map[string]*proxy{}, lastErr: map[string]string{},
 		log: log.New(os.Stderr, "slipway: ", log.LstdFlags|log.Lmsgprefix),
+	}
+	if damaged != nil {
+		a.log.Printf("%v; starting over as a new server", damaged)
+		a.notify("%v; starting over as a new server", damaged)
 	}
 	quit, stopping := context.WithCancel(ctx)
 	defer stopping()
@@ -109,7 +118,7 @@ func (a *agent) boot(ctx context.Context) {
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 	}
-	a.absorb(a.cfg.stage(ctx, a.st.clone()))
+	a.absorb(a.cfg.stage(ctx, a.st.clone(), true))
 	a.cfg.prune(a.st)
 }
 
@@ -171,7 +180,8 @@ func (a *agent) check(ctx context.Context) {
 	a.checkNow = false
 	ch, st := make(chan staged, 1), a.st.clone()
 	a.staging = ch
-	go func() { ch <- a.cfg.stage(ctx, st) }()
+	repair := a.cur == nil // never replace files under a running app
+	go func() { ch <- a.cfg.stage(ctx, st, repair) }()
 }
 
 // runnable reports whether there is a proven version to start.
@@ -438,6 +448,14 @@ func (a *agent) failTrial(err error) {
 // resume starts the proven version. Visitors are held until it is ready, however long that
 // takes: it worked before, so what is missing is probably something it depends on.
 func (a *agent) resume(ctx context.Context) {
+	if s := a.st.app(a.serviceName()); a.cfg.Service != nil && !a.cfg.intact(*s.Active) && s.Previous != nil && a.cfg.intact(*s.Previous) {
+		// The store could not replace it either. An older working version beats none, and the
+		// next check offers the newer one again.
+		a.log.Printf("the files of %s are damaged; going back to %s", s.Active.Version, s.Previous.Version)
+		a.notify("the files of %s are damaged; going back to %s", s.Active.Version, s.Previous.Version)
+		s.Active, s.Previous = s.Previous, nil
+		a.save()
+	}
 	set := a.active()
 	inst, err := a.start(set, false)
 	if err != nil {
@@ -643,7 +661,7 @@ func (a *agent) notify(format string, args ...any) {
 // Fetch verifies and unpacks the current versions into to without running anything. It is for
 // image builds and init containers, where the platform does the restarting.
 func Fetch(ctx context.Context, cfg *Config, to string) (map[string]release.Manifest, error) {
-	res := cfg.stage(ctx, &State{Apps: map[string]*AppState{}})
+	res := cfg.stage(ctx, &State{Apps: map[string]*AppState{}}, false)
 	out := map[string]release.Manifest{}
 	for _, f := range cfg.follows() {
 		if err := res.errs[f.App]; err != nil {

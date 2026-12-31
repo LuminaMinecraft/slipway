@@ -7,7 +7,9 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -103,7 +105,7 @@ func (p *proxy) dial() (*backend, net.Conn) {
 		if b == nil {
 			return nil, nil
 		}
-		server, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", b.addr)
+		server, err := dialApp(ctx, "tcp", b.addr)
 		if err == nil {
 			return b, server
 		}
@@ -170,6 +172,19 @@ func (b *backend) drain(ctx context.Context) {
 	case <-done:
 	case <-ctx.Done():
 	}
+}
+
+// dialApp reaches the app on this machine. Asked to listen on "localhost", some programs open
+// only the IPv6 address, so that is tried when nobody answers on the usual one.
+func dialApp(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	c, err := d.DialContext(ctx, network, addr)
+	if port, ok := strings.CutPrefix(addr, "127.0.0.1:"); ok && errors.Is(err, syscall.ECONNREFUSED) {
+		if c6, err6 := d.DialContext(ctx, network, "[::1]:"+port); err6 == nil {
+			return c6, nil
+		}
+	}
+	return c, err
 }
 
 // freePort finds an unused loopback port below the range that systems hand out to outgoing

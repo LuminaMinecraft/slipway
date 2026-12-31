@@ -173,6 +173,7 @@ func script(t *testing.T, body string, ready release.Ready) *agent {
 
 func put(t *testing.T, c *Config, in Installed, name, body string) {
 	os.MkdirAll(c.files(in), 0o755)
+	writeJSON(filepath.Join(c.home(in), "release.json"), release.Manifest{App: in.App, Version: in.Version})
 	if err := os.WriteFile(filepath.Join(c.files(in), name), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}

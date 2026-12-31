@@ -331,7 +331,7 @@ func (i *instance) watchReady(ctx context.Context) {
 
 var probe = &http.Client{
 	Timeout:       5 * time.Second,
-	Transport:     &http.Transport{DisableKeepAlives: true},
+	Transport:     &http.Transport{DisableKeepAlives: true, DialContext: dialApp},
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
@@ -341,7 +341,7 @@ func (i *instance) check(ctx context.Context) error {
 		return fmt.Errorf("no output line matches %q", r.Log)
 	}
 	if r.TCP != "" {
-		c, err := net.DialTimeout("tcp", r.TCP, 2*time.Second)
+		c, err := dialApp(ctx, "tcp", r.TCP)
 		if err != nil {
 			return err
 		}

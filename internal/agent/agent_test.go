@@ -85,7 +85,11 @@ func testApp() {
 		fmt.Fprint(w, os.Getenv("RELEASE_VERSION"))
 	})
 	fmt.Println("ready to serve")
-	http.ListenAndServe("127.0.0.1:"+os.Getenv("PORT"), nil)
+	host := "127.0.0.1"
+	if string(mode) == "ipv6" {
+		host = "[::1]"
+	}
+	http.ListenAndServe(host+":"+os.Getenv("PORT"), nil)
 }
 
 type fixture struct {
