@@ -33,6 +33,7 @@ type Trial struct {
 	Set      map[string]Installed `json:"set"`
 	Attempts int                  `json:"attempts"`
 	Force    bool                 `json:"force,omitempty"` // requested by a person: do not wait
+	Solo     bool                 `json:"solo,omitempty"`  // retried after a failed batch: do not wait either
 }
 
 // Probation watches a new version after its checks passed. Some releases start fine and fall
@@ -52,7 +53,7 @@ type State struct {
 	Apps      map[string]*AppState `json:"apps"`
 	Trial     *Trial               `json:"trial,omitempty"`
 	Probation *Probation           `json:"probation,omitempty"`
-	Solo      bool                 `json:"solo,omitempty"` // a batch failed: try its parts one by one
+	Solo      map[string]string    `json:"solo,omitempty"` // app -> version still to be tried alone after a batch failed
 }
 
 func (s *State) app(name string) *AppState {

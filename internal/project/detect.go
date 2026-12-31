@@ -30,28 +30,43 @@ func Detect(dir, app string) (stack string, p Project) {
 		}
 		return false
 	}
-	read := func(name string) string { b, _ := os.ReadFile(filepath.Join(dir, name)); return string(b) }
+	read := func(name string) string { return slurp(filepath.Join(dir, name)) }
 	binary := func(from string, build ...string) {
 		p.Build, p.Files, p.Run.Command = build, []bundle.File{{From: from, To: app}}, []string{"./" + app}
 	}
 
 	switch {
-	case has("go.mod"):
-		pkg := "."
-		if !has("main.go") {
-			if m, _ := filepath.Glob(filepath.Join(dir, "cmd", "*", "main.go")); len(m) == 1 {
-				pkg = "./cmd/" + filepath.Base(filepath.Dir(m[0]))
-			}
+	case has("go.mod", "go.work"):
+		pkg := pick(findDirs(dir, func(d string) bool { return isGoMain(d) }), app)
+		if pkg == "" {
+			break
+		}
+		if pkg != "." {
+			pkg = "./" + pkg
 		}
 		binary("dist/"+app, "CGO_ENABLED=0 go build -trimpath -o dist/"+app+" "+pkg)
 		return "go", p
 
 	case has("Cargo.toml"):
-		name := app
-		if m := regexp.MustCompile(`(?m)^\s*name\s*=\s*"([^"]+)"`).FindStringSubmatch(read("Cargo.toml")); m != nil {
+		crate := "."
+		if !strings.Contains(read("Cargo.toml"), "[package]") {
+			crate = pick(findDirs(dir, func(d string) bool {
+				_, err := os.Stat(filepath.Join(d, "src", "main.rs"))
+				return err == nil && strings.Contains(slurp(filepath.Join(d, "Cargo.toml")), "[package]")
+			}), app)
+			if crate == "" {
+				break
+			}
+		}
+		name, build := app, "cargo build --release --locked"
+		_, pkg, _ := strings.Cut(read(filepath.Join(crate, "Cargo.toml")), "[package]")
+		if m := regexp.MustCompile(`(?m)^\s*name\s*=\s*"([^"]+)"`).FindStringSubmatch(pkg); m != nil {
 			name = m[1]
 		}
-		binary("target/release/"+name, "cargo build --release --locked")
+		if crate != "." {
+			build += " -p " + name
+		}
+		binary("target/release/"+name, build)
 		return "rust", p
 
 	case has("package.json"):
@@ -62,7 +77,14 @@ func Detect(dir, app string) (stack string, p Project) {
 			Deps    map[string]string `json:"dependencies"`
 		}
 		_ = json.Unmarshal([]byte(read("package.json")), &pkg)
-		entry := pkg.Main
+		// "start" is what people really run; "main" is often left over from npm init.
+		entry := ""
+		if m := startRe.FindStringSubmatch(pkg.Scripts["start"]); m != nil {
+			entry = m[1]
+		}
+		if entry == "" {
+			entry = pkg.Main
+		}
 		if entry == "" {
 			entry = pkg.Module
 		}
@@ -113,7 +135,14 @@ func Detect(dir, app string) (stack string, p Project) {
 			p.Files = []bundle.File{{From: "*.py"}}
 		} else {
 			p.Build = append(p.Build, "python3 -m pip install --target dist/lib .")
-			p.Run.Command = []string{"python3", "-m", strings.ReplaceAll(app, "-", "_")}
+			module := pick(findDirs(dir, func(d string) bool {
+				_, err := os.Stat(filepath.Join(d, "__main__.py"))
+				return err == nil
+			}), strings.ReplaceAll(app, "-", "_"))
+			if module = filepath.Base(module); module == "." {
+				module = strings.ReplaceAll(app, "-", "_")
+			}
+			p.Run.Command = []string{"python3", "-m", module}
 		}
 		p.Build = append(p.Build, "touch dist/lib/.keep")
 		p.Files = append(p.Files, bundle.File{From: "dist/lib", To: "lib"})
@@ -195,4 +224,56 @@ func Init(dir, app, kind string) (string, error) {
 	}
 	_, err = f.Write(append(b, '\n'))
 	return stack, errors.Join(err, f.Close())
+}
+
+// startRe finds the script in a plain start command such as "node dist/server.js".
+var startRe = regexp.MustCompile(`^(?:node|bun|bun run)\s+(?:--\S+\s+)*([\w./-]+\.[cm]?[jt]sx?)\s*$`)
+
+func slurp(path string) string { b, _ := os.ReadFile(path); return string(b) }
+
+// findDirs lists folders, a few levels deep and relative to root, for which ok is true.
+func findDirs(root string, ok func(string) bool) (out []string) {
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		name := d.Name()
+		if rel != "." && (strings.HasPrefix(name, ".") || strings.Count(rel, string(filepath.Separator)) > 4 ||
+			name == "node_modules" || name == "vendor" || name == "testdata" || name == "target" || name == "dist" || name == "build") {
+			return filepath.SkipDir
+		}
+		if ok(p) {
+			out = append(out, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	return out
+}
+
+// pick chooses the obvious candidate: the root, the only one, or the one named like the app.
+func pick(dirs []string, app string) string {
+	for _, d := range dirs {
+		if d == "." || len(dirs) == 1 {
+			return d
+		}
+	}
+	for _, d := range dirs {
+		if filepath.Base(d) == app {
+			return d
+		}
+	}
+	return ""
+}
+
+var goMainRe = regexp.MustCompile(`(?m)^package main\b`)
+
+func isGoMain(dir string) bool {
+	files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
+	for _, f := range files {
+		if !strings.HasSuffix(f, "_test.go") && goMainRe.MatchString(slurp(f)) {
+			return true
+		}
+	}
+	return false
 }

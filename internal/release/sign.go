@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 )
 
@@ -56,7 +58,7 @@ func Open(kind string, data []byte, trusted []ed25519.PublicKey, out interface{ 
 		ok = ok || ed25519.Verify(k, message(kind, e.Payload), e.Sig)
 	}
 	if !ok {
-		return "", fmt.Errorf("%s signature is not from a trusted key", kind)
+		return "", fmt.Errorf("%s signature is not from a trusted key; compare \"keys\" with what slipway pubkey prints where you publish", kind)
 	}
 	dec := json.NewDecoder(bytes.NewReader(e.Payload))
 	if err := dec.Decode(out); err != nil {
@@ -90,6 +92,18 @@ func ParsePrivate(s string) (ed25519.PrivateKey, error) {
 		return nil, err
 	}
 	return ed25519.NewKeyFromSeed(b), nil
+}
+
+// IsPrivateKeyFile reports whether a file holds a slipway private key.
+func IsPrivateKeyFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	b := make([]byte, 64)
+	n, _ := io.ReadFull(f, b)
+	return strings.HasPrefix(strings.TrimSpace(string(b[:n])), keyPrefix)
 }
 
 // decodeKey never includes the input in its errors: it may be a private key.

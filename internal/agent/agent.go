@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"sort"
@@ -29,6 +30,8 @@ type agent struct {
 	cur      *instance       // the copy that serves traffic, nil while nothing runs
 	draining chan struct{}   // closed when the previous copy is gone, nil if there is none
 	quit     context.Context // done once slipway is stopping, which cuts draining short
+	routed   bool            // cur is ready and receives visitors
+	overdue  time.Time       // when an unready cur is worth reporting, zero once reported
 	crashes  int
 	retryAt  time.Time
 
@@ -101,7 +104,8 @@ func (a *agent) boot(ctx context.Context) {
 }
 
 func (a *agent) loop(ctx context.Context) (int, error) {
-	poll := time.NewTicker(a.cfg.poll())
+	// A little spread keeps a fleet that was restarted together from asking in the same second.
+	poll := time.NewTicker(a.cfg.poll() + rand.N(a.cfg.poll()/10+1))
 	defer poll.Stop()
 	requests := time.NewTicker(500 * time.Millisecond)
 	defer requests.Stop()
@@ -119,12 +123,18 @@ func (a *agent) loop(ctx context.Context) (int, error) {
 		if a.checkNow && a.staging == nil {
 			a.check(ctx)
 		}
-		var exited <-chan struct{}
+		var exited, ready <-chan struct{}
 		if a.cur != nil {
-			exited = a.cur.done
+			if exited = a.cur.done; !a.routed {
+				ready = a.cur.ready
+			}
 		}
 		select {
 		case <-ctx.Done():
+		case <-ready:
+			a.route(a.cur)
+			a.routed = true
+			a.log.Printf("running %s", describe(a.cur.set))
 		case <-exited:
 			if code, final := a.ended(); final {
 				return code, nil
@@ -137,6 +147,9 @@ func (a *agent) loop(ctx context.Context) (int, error) {
 			a.checkNow = true
 		case <-requests.C:
 			a.serveRequest()
+			if a.cur != nil && !a.routed && !a.overdue.IsZero() && time.Now().After(a.overdue) {
+				a.late()
+			}
 		}
 	}
 	return 0, nil
@@ -188,7 +201,7 @@ func (a *agent) absorb(res staged) {
 	}
 	// The check ran in the background, so drop what has since been proven or blocked, and keep
 	// what was already waiting if its app could not be checked this time.
-	set := map[string]Installed{}
+	set, solo := map[string]Installed{}, false
 	for _, f := range a.cfg.follows() {
 		in, ok := res.want[f.App]
 		if !ok && old != nil && res.errs[f.App] != nil {
@@ -198,19 +211,22 @@ func (a *agent) absorb(res staged) {
 		if !ok || st.Bad[in.Version] != "" || st.Active != nil && st.Active.ID == in.ID {
 			continue
 		}
-		if set[f.App] = in; a.st.Solo {
-			break
+		set[f.App] = in
+	}
+	for _, f := range a.cfg.follows() { // finish what a failed batch left over first
+		if in, ok := set[f.App]; ok && !solo && a.st.Solo[f.App] == in.Version {
+			set, solo = map[string]Installed{f.App: in}, true
 		}
 	}
-	if len(set) == 0 && len(res.errs) == 0 {
-		a.st.Solo = false
+	if !solo {
+		a.st.Solo = nil
 	}
 	_, hasService := set[a.serviceName()]
 	switch {
 	case len(set) == 0, !a.runnable() && !hasService:
 		a.st.Trial = nil
 	case old == nil || describe(old.Set) != describe(set):
-		a.st.Trial = &Trial{Set: set}
+		a.st.Trial = &Trial{Set: set, Solo: solo}
 		if a.cur != nil && !a.mayApply() {
 			a.log.Printf("%s is verified and waits for the next restart", describe(set))
 			a.notify("%s is ready and will be used after the next restart", describe(set))
@@ -244,13 +260,24 @@ func (a *agent) live() bool {
 }
 
 func (a *agent) mayApply() bool {
-	return a.cur == nil || a.cfg.Apply == "auto" || a.st.Trial.Force || a.st.Solo || a.live()
+	return a.cur == nil || a.cfg.Apply == "auto" || a.st.Trial.Force || a.st.Trial.Solo || a.live()
 }
 
 // try starts the trial and keeps it only if it proves itself.
 func (a *agent) try(ctx context.Context) {
 	a.waitDrain()
 	t, set, live := a.st.Trial, a.next(), a.live()
+	for _, p := range a.cfg.Plugins { // before stopping anything
+		if in, ok := t.Set[p.App]; ok {
+			if err := a.cfg.checkConflicts(in, p.To); err != nil {
+				a.setAside(err)
+				return
+			}
+		}
+	}
+	for app := range t.Set {
+		delete(a.st.Solo, app)
+	}
 	t.Attempts++
 	if !a.save() {
 		// Without a record of the attempt a bad release could not be caught after a crash.
@@ -264,7 +291,7 @@ func (a *agent) try(ctx context.Context) {
 	covered := a.cover(live)
 	inst, err := a.start(set, live)
 	if err == nil {
-		err = inst.await(ctx, true)
+		err = inst.await(ctx)
 	}
 	covered()
 	if ctx.Err() != nil { // we were asked to stop, which says nothing about the release
@@ -279,10 +306,23 @@ func (a *agent) try(ctx context.Context) {
 		if inst != nil {
 			inst.stop()
 		}
+		if conflict := (*conflictError)(nil); errors.As(err, &conflict) {
+			a.setAside(err)
+			return
+		}
 		a.failTrial(err)
 		return
 	}
 	a.passTrial(inst, live)
+}
+
+// setAside drops a trial without blaming the release. The regular check picks it up again once
+// the problem on this server is gone.
+func (a *agent) setAside(err error) {
+	a.log.Printf("%s cannot be used yet: %v", describe(a.st.Trial.Set), err)
+	a.notify("%s cannot be used yet: %v", describe(a.st.Trial.Set), err)
+	a.st.Trial = nil
+	a.save()
 }
 
 // cover handles the old copy dying while its replacement is still being checked: visitors are
@@ -334,7 +374,7 @@ func (a *agent) passTrial(inst *instance, live bool) {
 	a.st.Trial = nil
 	a.save()
 	old := a.cur
-	a.cur, a.crashes = inst, 0
+	a.cur, a.crashes, a.routed = inst, 0, true
 	a.console.attach(inst)
 	backends := a.route(inst)
 	if live {
@@ -350,11 +390,18 @@ func (a *agent) failTrial(err error) {
 	a.st.Trial = nil
 	what := describe(t.Set)
 	if len(t.Set) > 1 {
-		a.st.Solo = true
+		a.st.Solo = map[string]string{}
+		for app, in := range t.Set {
+			a.st.Solo[app] = in.Version
+		}
 		a.log.Printf("%s failed together: %v; trying them one at a time", what, err)
 	} else {
 		for app, in := range t.Set {
-			a.st.app(app).Bad[in.Version] = err.Error()
+			s := a.st.app(app)
+			s.Bad[in.Version] = err.Error()
+			if s.Previous != nil && s.Previous.Version == in.Version {
+				s.Previous = nil // a rollback to it failed, so it is no way back any more
+			}
 		}
 		a.log.Printf("%s FAILED and is blocked: %v", what, err)
 		back := "nothing else to run yet"
@@ -367,7 +414,8 @@ func (a *agent) failTrial(err error) {
 	a.checkNow = true
 }
 
-// resume starts the proven version.
+// resume starts the proven version. Visitors are held until it is ready, however long that
+// takes: it worked before, so what is missing is probably something it depends on.
 func (a *agent) resume(ctx context.Context) {
 	set := a.active()
 	inst, err := a.start(set, false)
@@ -376,14 +424,23 @@ func (a *agent) resume(ctx context.Context) {
 		a.crashed()
 		return
 	}
-	a.cur = inst
-	if err := inst.await(ctx, false); err != nil && ctx.Err() == nil && !inst.exited() {
-		a.log.Printf("%s is up but %v", describe(set), err)
+	a.cur, a.routed = inst, false
+	a.overdue = time.Now().Add(inst.run.Ready.Timeout.Or(60 * time.Second))
+	go inst.watchReady(ctx)
+}
+
+// late reports a proven version that does not become ready. Shortly after an update the update
+// is the likely cause, so it counts as a crash and can lead back to the previous version.
+func (a *agent) late() {
+	a.overdue = time.Time{}
+	if p := a.st.Probation; p != nil && time.Since(p.Since) < probationTime {
+		a.log.Printf("%s does not become ready; restarting it", describe(a.cur.set))
+		a.halt()
+		a.crashed()
+		return
 	}
-	if !inst.exited() && ctx.Err() == nil {
-		a.route(inst)
-		a.log.Printf("running %s", describe(set))
-	}
+	a.log.Printf("%s does not become ready; visitors are held back while slipway keeps checking", describe(a.cur.set))
+	a.notify("%s does not become ready; visitors are held back while slipway keeps checking", describe(a.cur.set))
 }
 
 // ended handles the app stopping on its own.
@@ -422,7 +479,7 @@ func (a *agent) giveUp() bool {
 	}
 	bad := map[string]Installed{}
 	for _, app := range p.Apps {
-		if s := a.st.app(app); s.Active != nil && s.Previous != nil {
+		if s := a.st.app(app); s.Active != nil && s.Previous != nil && s.Bad[s.Previous.Version] == "" {
 			bad[app] = *s.Active
 		}
 	}
@@ -470,7 +527,11 @@ func (a *agent) route(inst *instance) (old []*backend) {
 		if inst != nil {
 			addr = inst.ports[name]
 		}
-		old = append(old, p.swap(addr))
+		var gone <-chan struct{}
+		if inst != nil {
+			gone = inst.done
+		}
+		old = append(old, p.swap(addr, gone))
 	}
 	return old
 }

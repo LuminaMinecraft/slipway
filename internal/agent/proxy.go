@@ -15,6 +15,9 @@ import (
 // then look like a slow request instead of a refused one.
 const waitForBackend = 30 * time.Second
 
+// halfOpen bounds how long a client may keep sending after the app closed its side.
+const halfOpen = time.Hour
+
 // proxy owns one public address and forwards each new connection to the current backend.
 type proxy struct {
 	ln     net.Listener
@@ -27,7 +30,8 @@ type proxy struct {
 
 type backend struct {
 	addr string
-	open sync.WaitGroup // connections, including ones being dialled
+	gone <-chan struct{} // closed when the app has exited
+	open sync.WaitGroup  // connections, including ones being dialled
 }
 
 func newProxy(addr string, header bool) (*proxy, error) {
@@ -55,13 +59,13 @@ func (p *proxy) serve() {
 }
 
 // swap sends new connections to addr ("" for nowhere) and returns the old backend.
-func (p *proxy) swap(addr string) *backend {
+func (p *proxy) swap(addr string, gone <-chan struct{}) *backend {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	old := p.current
 	p.current = nil
 	if addr != "" {
-		p.current = &backend{addr: addr}
+		p.current = &backend{addr: addr, gone: gone}
 	}
 	close(p.changed)
 	p.changed = make(chan struct{})
@@ -125,16 +129,16 @@ func (p *proxy) handle(client net.Conn) {
 			return
 		}
 	}
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); pipe(server, client) }()
-	go func() {
-		defer wg.Done()
-		pipe(client, server)
-		// The app is done answering; do not let an idle client hold the connection open.
-		client.SetReadDeadline(time.Now().Add(10 * time.Second))
-	}()
-	wg.Wait()
+	upload := make(chan struct{})
+	go func() { defer close(upload); pipe(server, client) }()
+	pipe(client, server)
+	// The app has finished answering, but the client may rightly still be sending. Wait for it,
+	// unless the app is gone and nobody could receive it.
+	select {
+	case <-upload:
+	case <-b.gone:
+	case <-time.After(halfOpen):
+	}
 }
 
 // pipe passes on a half-close; if copying fails it tears down both sides.

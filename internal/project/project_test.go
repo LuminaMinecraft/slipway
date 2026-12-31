@@ -82,7 +82,10 @@ func TestInitDetects(t *testing.T) {
 	} {
 		for _, kind := range []string{KindService, KindPlugin, KindLibrary} {
 			dir := t.TempDir()
-			os.WriteFile(filepath.Join(dir, file), []byte("{}"), 0o644)
+			os.WriteFile(filepath.Join(dir, file), []byte(map[string]string{"Cargo.toml": "[package]\nname = \"x\""}[file]), 0o644)
+			if file == "go.mod" {
+				os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main"), 0o644)
+			}
 			stack, err := Init(dir, "app", kind)
 			if err != nil || stack != want {
 				t.Errorf("%s as %s: %q %v", file, kind, stack, err)
@@ -102,5 +105,44 @@ func TestInitDetects(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, "src/main/kotlin"), 0o755)
 	if stack, _ := Detect(dir, "app"); stack != "kotlin" {
 		t.Errorf("kotlin detected as %q", stack)
+	}
+}
+
+func TestInitFindsTheRealEntryPoint(t *testing.T) {
+	for name, c := range map[string]struct {
+		files        map[string]string
+		build, start string
+	}{
+		"built node app":  {map[string]string{"package.json": `{"main":"index.js","scripts":{"build":"tsc","start":"node --enable-source-maps dist/server.js"}}`}, "npm run build", "node dist/server.js"},
+		"python package":  {map[string]string{"pyproject.toml": "", "src/web/__main__.py": ""}, "pip install --target dist/lib .", "python3 -m web"},
+		"go workspace":    {map[string]string{"go.work": "", "apps/api/go.mod": "", "apps/api/cmd/api/main.go": "package main"}, "./apps/api/cmd/api", "./app"},
+		"rust workspace":  {map[string]string{"Cargo.toml": "[workspace]", "crates/lib/Cargo.toml": "[package]\nname=\"lib\"", "crates/srv/Cargo.toml": "[package]\nname = \"srv\"", "crates/srv/src/main.rs": ""}, "-p srv", "./app"},
+		"two go programs": {map[string]string{"go.mod": "", "cmd/app/main.go": "package main", "cmd/tool/main.go": "package main"}, "./cmd/app", "./app"},
+	} {
+		dir := t.TempDir()
+		for f, body := range c.files {
+			os.MkdirAll(filepath.Dir(filepath.Join(dir, f)), 0o755)
+			os.WriteFile(filepath.Join(dir, f), []byte(body), 0o644)
+		}
+		_, p := Detect(dir, "app")
+		if !strings.Contains(strings.Join(p.Build, "\n"), c.build) || strings.Join(p.Run.Command, " ") != c.start {
+			t.Errorf("%s: build %q, start %q", name, p.Build, p.Run.Command)
+		}
+	}
+}
+
+func TestSigningKeyIsNeverShipped(t *testing.T) {
+	dir := t.TempDir()
+	key, _, _ := release.NewKey()
+	os.WriteFile(filepath.Join(dir, "k.txt"), []byte(key+"\n"), 0o600)
+	p := &Project{App: "x", Files: []bundle.File{{From: "k.txt"}}, Registry: []string{"touch published"}}
+	if _, err := p.Pack(context.Background(), dir, "1", "any", filepath.Join(dir, "out"), false); err == nil {
+		t.Error("the signing key was packed")
+	}
+	if err := p.PublishRegistry(context.Background(), dir, "1", "stable"); err == nil {
+		t.Error("a folder with the signing key was published")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "published")); err == nil {
+		t.Error("the registry command ran anyway")
 	}
 }

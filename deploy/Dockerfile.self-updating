@@ -1,0 +1,9 @@
+# Plain Docker: slipway is the entrypoint and updates the app live, without new images.
+#   docker build -f Dockerfile.self-updating -t web .
+#   docker run -d --init --restart on-failure -p 8080:8080 -v web:/var/lib/web -e SLIPWAY_TOKEN web
+# The base image must contain what the app needs to run, here Node.
+FROM node:22-slim
+COPY slipway /usr/local/bin/slipway
+COPY web.json /etc/slipway.agent.json
+VOLUME /var/lib/web
+ENTRYPOINT ["slipway", "run", "-config", "/etc/slipway.agent.json"]

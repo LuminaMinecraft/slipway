@@ -3,11 +3,13 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -24,6 +26,7 @@ const usage = `slipway ships releases of anything: verified, checked, and undone
 In a project:
   init      [-app NAME] [-kind service|plugin|library]   write slipway.json for the detected stack
   keygen    [-out FILE]                                  create a signing key
+  pubkey                                                 print the public half of SLIPWAY_SIGNING_KEY
   pack      [-version V] [-target OS/ARCH] [-out DIR]    build and archive one platform
   publish   [-version V] [-from DIR] [-channel A,B]      sign and upload everything packed
   promote   -version V -channel A,B                      point channels at a published version
@@ -72,9 +75,16 @@ func dispatch(ctx context.Context, cmd string, args []string) (int, error) {
 		}
 		return 0, err
 	case "keygen":
-		out := fs.String("out", "slipway.key", "private key file")
+		out := fs.String("out", "", "private key file (default: slipway/signing.key in your user config folder)")
 		fs.Parse(args)
 		return 0, keygen(*out)
+	case "pubkey":
+		fs.Parse(args)
+		key, err := signingKey()
+		if err == nil {
+			fmt.Println(release.FormatPublic(key.Public().(ed25519.PublicKey)))
+		}
+		return 0, err
 	case "pack", "publish", "promote":
 		return 0, build(ctx, cmd, fs, args)
 	case "run", "status", "check", "rollback", "unblock", "fetch":
@@ -90,7 +100,32 @@ func dispatch(ctx context.Context, cmd string, args []string) (int, error) {
 	return 2, fmt.Errorf("unknown command %q", cmd)
 }
 
+func signingKey() (ed25519.PrivateKey, error) {
+	text, err := agent.Secret("SLIPWAY_SIGNING_KEY")
+	if err != nil {
+		return nil, err
+	}
+	if text == "" {
+		return nil, errors.New("set SLIPWAY_SIGNING_KEY, or SLIPWAY_SIGNING_KEY_FILE to the file that slipway keygen wrote")
+	}
+	key, err := release.ParsePrivate(text)
+	if err != nil {
+		return nil, fmt.Errorf("SLIPWAY_SIGNING_KEY: %w", err)
+	}
+	return key, nil
+}
+
 func keygen(out string) error {
+	if out == "" {
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			return err
+		}
+		out = filepath.Join(dir, "slipway", "signing.key")
+		if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+			return err
+		}
+	}
 	private, public, err := release.NewKey()
 	if err != nil {
 		return err
@@ -141,7 +176,9 @@ func build(ctx context.Context, cmd string, fs *flag.FlagSet, args []string) err
 		if cmd == "promote" {
 			return errors.New("-channel is required")
 		}
-		*channel = release.ChannelFor(*v)
+		if *channel = release.ChannelFor(*v); *channel == "" {
+			return fmt.Errorf("%s is a pre-release without a name such as rc or beta; say where it goes with -channel", *v)
+		}
 	}
 	channels := strings.Split(*channel, ",")
 	if len(p.Files) > 0 {
@@ -156,13 +193,9 @@ func build(ctx context.Context, cmd string, fs *flag.FlagSet, args []string) err
 		if err != nil {
 			return err
 		}
-		text, err := agent.Secret("SLIPWAY_SIGNING_KEY")
+		private, err := signingKey()
 		if err != nil {
 			return err
-		}
-		private, err := release.ParsePrivate(text)
-		if err != nil {
-			return fmt.Errorf("SLIPWAY_SIGNING_KEY: %w", err)
 		}
 		key, err := p.Signer(private)
 		if err != nil {

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,24 +28,38 @@ type gitHub struct {
 	api   string // https://api.github.com/repos/owner/repo
 	token string
 	c     *http.Client
+
+	// Servers ask the same question every minute. Unchanged answers are free with an ETag,
+	// which matters because all servers sharing a token share one hourly limit.
+	mu      sync.Mutex
+	seen    map[string]seenRelease
+	pointer map[int64][]byte
+	pause   time.Time // set when GitHub asks us to slow down
+}
+
+type seenRelease struct {
+	etag string
+	r    ghRelease
 }
 
 func newGitHub(repo, token string) (*gitHub, error) {
 	if !repoRe.MatchString(repo) {
 		return nil, fmt.Errorf("github store %q: want owner/repo", repo)
 	}
-	return &gitHub{"https://api.github.com/repos/" + repo, token, client()}, nil
+	return &gitHub{api: "https://api.github.com/repos/" + repo, token: token, c: client()}, nil
 }
 
 type ghAsset struct {
-	ID    int64  `json:"id"`
-	Name  string `json:"name"`
-	State string `json:"state"`
+	ID      int64     `json:"id"`
+	Name    string    `json:"name"`
+	State   string    `json:"state"`
+	Created time.Time `json:"created_at"`
 }
 
 type ghRelease struct {
 	ID        int64     `json:"id"`
 	UploadURL string    `json:"upload_url"`
+	Draft     bool      `json:"draft"`
 	Assets    []ghAsset `json:"assets"`
 }
 
@@ -67,14 +82,43 @@ func (g *gitHub) call(ctx context.Context, method, path string, in, out any) err
 	if out == nil {
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return json.NewDecoder(io.LimitReader(resp.Body, maxDocument)).Decode(out)
 }
 
 func versionTag(app, version string) string { return app + "@" + version }
 func channelTag(app string) string          { return "channels/" + app }
 
-func (g *gitHub) release(ctx context.Context, tag string) (r ghRelease, err error) {
-	return r, g.call(ctx, http.MethodGet, "/releases/tags/"+url.PathEscape(tag), nil, &r)
+func (g *gitHub) release(ctx context.Context, tag string) (ghRelease, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if time.Now().Before(g.pause) {
+		return ghRelease{}, &rateLimited{g.pause}
+	}
+	header := map[string]string{"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+	last := g.seen[tag]
+	if last.etag != "" {
+		header["If-None-Match"] = last.etag
+	}
+	resp, err := send(ctx, g.c, http.MethodGet, g.api+"/releases/tags/"+url.PathEscape(tag), g.token, header, nil)
+	if err != nil {
+		if limit := (*rateLimited)(nil); errors.As(err, &limit) {
+			g.pause = limit.until
+		}
+		return ghRelease{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		return last.r, nil
+	}
+	var r ghRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDocument)).Decode(&r); err != nil {
+		return r, err
+	}
+	if g.seen == nil {
+		g.seen = map[string]seenRelease{}
+	}
+	g.seen[tag] = seenRelease{resp.Header.Get("ETag"), r}
+	return r, nil
 }
 
 func (g *gitHub) asset(ctx context.Context, id int64) (io.ReadCloser, error) {
@@ -131,7 +175,16 @@ func (g *gitHub) Pointer(ctx context.Context, app, channel string) ([]byte, erro
 	if len(ps) == 0 {
 		return nil, fmt.Errorf("channel %s: %w", channel, ErrNotFound)
 	}
-	return readAll(g.asset(ctx, ps[0].id))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if doc, ok := g.pointer[ps[0].id]; ok { // an uploaded asset never changes
+		return doc, nil
+	}
+	doc, err := readAll(g.asset(ctx, ps[0].id))
+	if err == nil {
+		g.pointer = map[int64][]byte{ps[0].id: doc}
+	}
+	return doc, err
 }
 
 func (g *gitHub) upload(ctx context.Context, r ghRelease, name string, body io.Reader) error {
@@ -141,7 +194,15 @@ func (g *gitHub) upload(ctx context.Context, r ghRelease, name string, body io.R
 	if err != nil {
 		return fmt.Errorf("upload %s: %w", name, err)
 	}
-	return resp.Body.Close()
+	defer resp.Body.Close()
+	var got ghAsset
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDocument)).Decode(&got); err != nil {
+		return fmt.Errorf("upload %s: %w", name, err)
+	}
+	if got.Name != name { // GitHub renames what it does not like, and servers would never find it
+		return fmt.Errorf("GitHub stored %s as %s; use a simpler app name or version", name, got.Name)
+	}
+	return nil
 }
 
 // Publish uploads to a draft, which servers cannot see, and reveals it once it is complete.
@@ -159,8 +220,9 @@ func (g *gitHub) Publish(ctx context.Context, app, version string, manifest []by
 		return err
 	}
 	path := fmt.Sprintf("/releases/%d", r.ID)
+	private := true // still a draft for certain, so safe to delete
 	defer func() {
-		if err != nil {
+		if err != nil && private {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
 			_ = g.call(ctx, http.MethodDelete, path, nil, nil)
@@ -180,12 +242,27 @@ func (g *gitHub) Publish(ctx context.Context, app, version string, manifest []by
 	if err := g.upload(ctx, r, "manifest.json", bytes.NewReader(manifest)); err != nil {
 		return err
 	}
-	return g.call(ctx, http.MethodPatch, path, map[string]any{"draft": false}, nil)
+	private = false
+	err = g.call(ctx, http.MethodPatch, path, map[string]any{"draft": false}, nil)
+	if err == nil {
+		return nil
+	}
+	// The answer may have been lost after GitHub did the work. Look before drawing conclusions.
+	var now ghRelease
+	if look := g.call(ctx, http.MethodGet, path, nil, &now); look != nil {
+		return fmt.Errorf("GitHub did not confirm the release; run publish again to finish it: %w", err)
+	}
+	if private = now.Draft; private {
+		return err
+	}
+	return nil
 }
 
 const keepPointers = 5
 
-func (g *gitHub) SetPointer(ctx context.Context, app, channel string, seq int64, data []byte) error {
+// SetPointer relies on GitHub refusing two assets with one name: of two publishers that saw the
+// same pointer, both try to upload the next number, and only one can.
+func (g *gitHub) SetPointer(ctx context.Context, app, channel string, _ []byte, seq int64, data []byte) error {
 	r, err := g.release(ctx, channelTag(app))
 	if errors.Is(err, ErrNotFound) {
 		err = g.call(ctx, http.MethodPost, "/releases", map[string]any{
@@ -196,7 +273,13 @@ func (g *gitHub) SetPointer(ctx context.Context, app, channel string, seq int64,
 	if err != nil {
 		return err
 	}
-	if err := g.upload(ctx, r, fmt.Sprintf("%s.%d.json", channel, seq), bytes.NewReader(data)); err != nil {
+	name := fmt.Sprintf("%s.%d.json", channel, seq)
+	for _, a := range r.Assets { // left behind by an upload that was cut off
+		if a.Name == name && a.State != "uploaded" && time.Since(a.Created) > 5*time.Minute {
+			_ = g.call(ctx, http.MethodDelete, fmt.Sprintf("/releases/assets/%d", a.ID), nil, nil)
+		}
+	}
+	if err := g.upload(ctx, r, name, bytes.NewReader(data)); err != nil {
 		return err
 	}
 	// Tidying up is best effort: the new pointer is already live.

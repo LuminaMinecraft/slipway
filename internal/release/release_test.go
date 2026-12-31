@@ -23,7 +23,7 @@ func TestCompare(t *testing.T) {
 }
 
 func TestChannelFor(t *testing.T) {
-	for v, want := range map[string]string{"1.2.0": "stable", "1.2.0-rc.1": "rc", "1.2.0-RC1": "rc", "1.2.0-beta.3": "beta", "2026.12.31": "stable", "a1b2c3d": "stable"} {
+	for v, want := range map[string]string{"1.2.0": "stable", "1.2.0-rc.1": "rc", "1.2.0-RC1": "rc", "1.2.0-beta.3": "beta", "2026.12.31": "stable", "a1b2c3d": "stable", "1.2.3-1": "", "1.2.3-0.beta": ""} {
 		if got := ChannelFor(v); got != want {
 			t.Errorf("%s goes to %s, want %s", v, got, want)
 		}

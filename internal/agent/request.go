@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ type Request struct {
 	Action  string `json:"action"` // rollback, unblock or check
 	App     string `json:"app,omitempty"`
 	Version string `json:"version,omitempty"`
+	ID      string `json:"id,omitempty"` // matches an answer to its request
 }
 
 func requestPath(dir string) string { return filepath.Join(dir, "request.json") }
@@ -58,6 +60,7 @@ func (r Request) apply(c *Config, st *State) (string, error) {
 }
 
 type answer struct {
+	ID      string `json:"id"`
 	Message string `json:"message"`
 	Error   string `json:"error,omitempty"`
 }
@@ -72,6 +75,7 @@ func (a *agent) serveRequest() {
 	if err = json.Unmarshal(b, &r); err == nil {
 		ans.Message, err = r.apply(a.cfg, a.st)
 	}
+	ans.ID = r.ID
 	if err != nil {
 		ans.Error = err.Error()
 	} else {
@@ -102,16 +106,16 @@ func Send(c *Config, r Request) (string, error) {
 	} else if !errors.Is(err, ErrLocked) {
 		return "", err
 	}
-	os.Remove(answerPath(c.Dir))
+	r.ID = rand.Text()
 	if err := writeJSON(requestPath(c.Dir), r); err != nil {
 		return "", err
 	}
 	for range 600 {
 		if b, err := os.ReadFile(answerPath(c.Dir)); err == nil {
-			os.Remove(answerPath(c.Dir))
 			var ans answer
-			if err := json.Unmarshal(b, &ans); err != nil {
-				return "", err
+			if err := json.Unmarshal(b, &ans); err != nil || ans.ID != r.ID {
+				time.Sleep(200 * time.Millisecond)
+				continue
 			}
 			if ans.Error != "" {
 				return "", errors.New(ans.Error)

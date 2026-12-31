@@ -14,6 +14,7 @@ import (
 
 	"github.com/LuminaMinecraft/slipway/internal/bundle"
 	"github.com/LuminaMinecraft/slipway/internal/release"
+	"github.com/LuminaMinecraft/slipway/internal/store"
 )
 
 // staged is what an update check found.
@@ -47,6 +48,9 @@ func (c *Config) stageOne(ctx context.Context, st *State, f *Follow) (*Installed
 	var seq int64
 	if version == "" {
 		doc, err := s.Pointer(ctx, f.App, f.Channel)
+		if errors.Is(err, store.ErrNotFound) && !c.hasToken {
+			err = fmt.Errorf("%w (nothing published yet? a private repository also needs SLIPWAY_TOKEN)", err)
+		}
 		if err != nil {
 			return nil, 0, fmt.Errorf("channel %s: %w", f.Channel, err)
 		}

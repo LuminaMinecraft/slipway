@@ -112,6 +112,25 @@ func (p *Project) PublishRegistry(ctx context.Context, dir, version, channel str
 	if err := errors.Join(release.CheckVersion(version), release.CheckChannel(channel)); err != nil {
 		return err
 	}
+	if len(p.Registry) == 0 {
+		return nil
+	}
+	// npm and others upload the whole folder unless told otherwise.
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
+			return filepath.SkipDir
+		}
+		if d.Type().IsRegular() && release.IsPrivateKeyFile(path) {
+			return fmt.Errorf("%s is your private signing key and could be uploaded; move it out of the project", path)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
 	return shell(ctx, dir, []string{"VERSION=" + version, "CHANNEL=" + channel}, p.Registry)
 }
 
@@ -237,8 +256,14 @@ func (p *Project) Publish(ctx context.Context, s store.Store, key Signer, versio
 	if len(files) == 0 {
 		return fmt.Errorf("no packed archives of %s %s in %s; run slipway pack first", p.App, version, from)
 	}
-	if err := mayMove(ctx, s, key, p.App, version, channels); err != nil {
-		return err
+	for _, c := range channels { // before uploading anything; move checks again
+		_, now, err := readPointer(ctx, s, key, p.App, c)
+		if err != nil {
+			return err
+		}
+		if err := mayMove(ctx, s, key, now, p.App, version); err != nil {
+			return err
+		}
 	}
 	doc, err := release.Seal(release.KindManifest, m, key.key)
 	if err != nil {
@@ -258,42 +283,45 @@ func (p *Project) Publish(ctx context.Context, s store.Store, key Signer, versio
 	if err != nil {
 		return err
 	}
-	return Promote(ctx, s, key, p.App, version, channels)
+	return move(ctx, s, key, p.App, version, channels, true)
+}
+
+// readPointer returns a channel's current pointer, or nil if the channel does not exist yet.
+func readPointer(ctx context.Context, s store.Reader, key Signer, app, channel string) ([]byte, *release.Pointer, error) {
+	doc, err := s.Pointer(ctx, app, channel)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("channel %s: %w", channel, err)
+	}
+	var p release.Pointer
+	if _, err := release.Open(release.KindPointer, doc, key.trusted, &p); err != nil {
+		return nil, nil, fmt.Errorf("channel %s: %w", channel, err)
+	}
+	return doc, &p, nil
 }
 
 // mayMove refuses a publish that would take a channel backwards, such as re-running an old CI
 // job or tagging a hotfix for an old line. Going back is what Promote is for.
-func mayMove(ctx context.Context, s store.Reader, key Signer, app, version string, channels []string) error {
-	for _, c := range channels {
-		doc, err := s.Pointer(ctx, app, c)
+func mayMove(ctx context.Context, s store.Reader, key Signer, now *release.Pointer, app, version string) error {
+	if now == nil || now.Version == version {
+		return nil
+	}
+	order, known := release.Compare(version, now.Version)
+	if !known { // not semver: an existing version that is older than the current one is a re-run
+		mine, _, err := openManifest(ctx, s, key, app, version)
 		if errors.Is(err, store.ErrNotFound) {
-			continue
+			return nil
 		}
-		if err != nil {
+		current, _, err2 := openManifest(ctx, s, key, app, now.Version)
+		if err := errors.Join(err, err2); err != nil {
 			return err
 		}
-		var now release.Pointer
-		if _, err := release.Open(release.KindPointer, doc, key.trusted, &now); err != nil {
-			return fmt.Errorf("channel %s: %w", c, err)
-		}
-		if now.Version == version {
-			continue
-		}
-		order, known := release.Compare(version, now.Version)
-		if !known { // not semver: an existing version that is older than the current one is a re-run
-			mine, _, err := openManifest(ctx, s, key, app, version)
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			current, _, err2 := openManifest(ctx, s, key, app, now.Version)
-			if err := errors.Join(err, err2); err != nil {
-				return err
-			}
-			order = mine.Created.Compare(current.Created)
-		}
-		if order < 0 {
-			return fmt.Errorf("%s is on %s, which is newer than %s; to go back on purpose, use slipway promote, or publish to another channel", c, now.Version, version)
-		}
+		order = mine.Created.Compare(current.Created)
+	}
+	if order < 0 {
+		return fmt.Errorf("%s is on %s, which is newer than %s; to go back on purpose, use slipway promote, or publish to another channel", now.Channel, now.Version, version)
 	}
 	return nil
 }
@@ -313,6 +341,10 @@ func openManifest(ctx context.Context, s store.Reader, key Signer, app, version 
 // Promote points channels at a published version. The files are not rebuilt or re-uploaded.
 // Promoting an older version is how a whole fleet is rolled back.
 func Promote(ctx context.Context, s store.Store, key Signer, app, version string, channels []string) error {
+	return move(ctx, s, key, app, version, channels, false)
+}
+
+func move(ctx context.Context, s store.Store, key Signer, app, version string, channels []string, forwardOnly bool) error {
 	for _, c := range channels {
 		if err := release.CheckChannel(c); err != nil {
 			return err
@@ -323,26 +355,42 @@ func Promote(ctx context.Context, s store.Store, key Signer, app, version string
 		return err
 	}
 	for _, c := range channels {
-		seq := time.Now().UnixMilli()
-		doc, err := s.Pointer(ctx, app, c)
-		if err == nil {
-			var old release.Pointer
-			if _, err := release.Open(release.KindPointer, doc, key.trusted, &old); err != nil {
+		for attempt := 0; ; attempt++ {
+			err := moveOne(ctx, s, key, app, version, sum, c, forwardOnly)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, store.ErrConflict) || attempt == 5 {
 				return fmt.Errorf("channel %s: %w", c, err)
 			}
-			seq = max(seq, old.Seq+1)
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		doc, err = release.Seal(release.KindPointer, release.Pointer{
-			Schema: release.Schema, App: app, Channel: c, Version: version, Manifest: sum, Seq: seq,
-		}, key.key)
-		if err != nil {
-			return err
-		}
-		if err := s.SetPointer(ctx, app, c, seq, doc); err != nil {
-			return fmt.Errorf("channel %s: %w", c, err)
+			time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
 		}
 	}
 	return nil
+}
+
+func moveOne(ctx context.Context, s store.Store, key Signer, app, version, sum, channel string, forwardOnly bool) error {
+	old, now, err := readPointer(ctx, s, key, app, channel)
+	if err != nil {
+		return err
+	}
+	// Counting up from the pointer just read is what lets the store notice a second publisher.
+	// A new channel starts at the time instead, in case the store was wiped: servers remember
+	// the highest number they have seen.
+	seq := time.Now().Truncate(time.Minute).UnixMilli()
+	if now != nil {
+		seq = now.Seq + 1
+	}
+	if forwardOnly {
+		if err := mayMove(ctx, s, key, now, app, version); err != nil {
+			return err
+		}
+	}
+	doc, err := release.Seal(release.KindPointer, release.Pointer{
+		Schema: release.Schema, App: app, Channel: channel, Version: version, Manifest: sum, Seq: seq,
+	}, key.key)
+	if err != nil {
+		return err
+	}
+	return s.SetPointer(ctx, app, channel, old, seq, doc)
 }

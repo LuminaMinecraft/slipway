@@ -2,9 +2,11 @@ package project
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/LuminaMinecraft/slipway/internal/bundle"
@@ -54,5 +56,50 @@ func TestPublishNeverMovesAChannelBack(t *testing.T) {
 	}
 	if err := Promote(ctx, st, s, "web", "1.9.0", []string{"stable"}); err != nil {
 		t.Errorf("deliberate promote: %v", err)
+	}
+}
+
+// overlap lets a second publisher finish while the first is still uploading.
+type overlap struct {
+	store.Dir
+	during func()
+}
+
+func (o overlap) Publish(ctx context.Context, app, version string, m []byte, files []string) error {
+	err := o.Dir.Publish(ctx, app, version, m, files)
+	o.during()
+	return err
+}
+
+func TestOverlappingPublishes(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	st := store.Dir(filepath.Join(dir, "store"))
+	text, _, _ := release.NewKey()
+	key, _ := release.ParsePrivate(text)
+	p := &Project{App: "web", Files: []bundle.File{{From: "f"}}}
+	s, _ := p.Signer(key)
+	os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644)
+	for i := range 9 {
+		if _, err := p.Pack(ctx, dir, fmt.Sprintf("%d.0.0", i+1), "any", dir, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stable := []string{"stable"}
+	err := p.Publish(ctx, overlap{st, func() {
+		if err := p.Publish(ctx, st, s, "2.0.0", dir, stable); err != nil {
+			t.Fatal(err)
+		}
+	}}, s, "1.0.0", dir, stable)
+	if err == nil {
+		t.Error("the slower, older publish was not refused")
+	}
+	var wg sync.WaitGroup
+	for i := 3; i <= 9; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); p.Publish(ctx, st, s, fmt.Sprintf("%d.0.0", i), dir, stable) }()
+	}
+	wg.Wait()
+	if _, now, err := readPointer(ctx, st, s, "web", "stable"); err != nil || now.Version != "9.0.0" {
+		t.Errorf("after seven publishes at once the channel is on %+v (%v), want 9.0.0", now, err)
 	}
 }
