@@ -10,6 +10,7 @@ fail() {
   echo "FAIL kubernetes: $*" >&2
   kubectl get all -A -o wide >&2 2>/dev/null || true
   kubectl get events -A --sort-by=.lastTimestamp >&2 2>/dev/null || true
+  kubectl logs -n slipway check >&2 2>/dev/null || true
   kubectl logs -n slipway -l app=web --all-containers=true --tail=100 >&2 2>/dev/null || true
   exit 1
 }
@@ -54,7 +55,7 @@ build_image() {
   cat > "$work/context/web.json" <<EOF
 {"dir":"/tmp/slipway","store":"http://127.0.0.1:8765/","keys":["$pub"],"service":{"app":"web"}}
 EOF
-  docker build --network host -f "$work/context/Dockerfile.fixed" -t "slipway-e2e:$version" "$work/context" >"$work/docker.log" 2>&1 || { cat "$work/docker.log" >&2; fail "image build failed for $version"; }
+  docker build --network host --build-arg VERSION="$version" -f "$work/context/Dockerfile.fixed" -t "slipway-e2e:$version" "$work/context" >"$work/docker.log" 2>&1 || { cat "$work/docker.log" >&2; fail "image build failed for $version"; }
   kind load docker-image "slipway-e2e:$version" --name "$cluster" >/dev/null || fail "could not load $version image into kind"
 }
 kind create cluster --name "$cluster" --image kindest/node:v1.31.4 --wait 60s >"$work/kind.log" 2>&1 || { cat "$work/kind.log" >&2; fail "kind cluster creation failed"; }
@@ -103,7 +104,7 @@ kubectl set image -n slipway deployment/web web=slipway-e2e:1.1.0 >/dev/null
 kubectl rollout status -n slipway deployment/web --timeout=60s || fail "1.1.0 rollout failed"
 kubectl exec -n slipway load -- sh -c 'while [ ! -e /tmp/done ]; do sleep .1; done; test ! -e /tmp/failures' || fail "requests failed during 1.1.0 rollout"
 kubectl delete pod -n slipway load --wait=true >/dev/null
-kubectl run -n slipway check --image=busybox:1.37.0 --restart=Never --command -- sh -c 'test "$(wget -q -T 2 -O - http://web:8080/)" = 1.1.0' >/dev/null
+kubectl run -n slipway check --image=busybox:1.37.0 --restart=Never --command -- sh -c 'got=$(wget -q -T 2 -O - http://web:8080/); echo "got $got"; test "$got" = 1.1.0' >/dev/null
 kubectl wait -n slipway --for=jsonpath='{.status.phase}'=Succeeded pod/check --timeout=20s >/dev/null || fail "Service did not serve 1.1.0"
 kubectl delete pod -n slipway check --wait=true >/dev/null
 echo 'ok   kubernetes: 1.1.0 rolled out with no failed in-cluster requests'
@@ -112,7 +113,7 @@ ship 1.2.0 false
 build_image 1.2.0
 kubectl set image -n slipway deployment/web web=slipway-e2e:1.2.0 >/dev/null
 if kubectl rollout status -n slipway deployment/web --timeout=20s >"$work/bad-rollout.log" 2>&1; then fail "never-ready release unexpectedly completed rollout"; fi
-kubectl run -n slipway check --image=busybox:1.37.0 --restart=Never --command -- sh -c 'test "$(wget -q -T 2 -O - http://web:8080/)" = 1.1.0' >/dev/null
+kubectl run -n slipway check --image=busybox:1.37.0 --restart=Never --command -- sh -c 'got=$(wget -q -T 2 -O - http://web:8080/); echo "got $got"; test "$got" = 1.1.0' >/dev/null
 kubectl wait -n slipway --for=jsonpath='{.status.phase}'=Succeeded pod/check --timeout=20s >/dev/null || fail "1.1.0 stopped answering after failed rollout"
 kubectl delete pod -n slipway check --wait=true >/dev/null
 kubectl rollout undo -n slipway deployment/web >/dev/null || fail "kubectl rollout undo failed"
@@ -127,7 +128,7 @@ CMD ["sh", "-c", "sleep 3600"]
 EOF
 docker build -f "$work/store-image.Dockerfile" -t slipway-e2e-store:1 "$work" >"$work/store-image.log" 2>&1 || { cat "$work/store-image.log" >&2; fail "could not build mounted-store image"; }
 # The final image holds only the app. The "fetch" stage is the one with slipway in it.
-docker build --network host --target fetch -f "$work/context/Dockerfile.fixed" -t slipway-e2e-tool:1 "$work/context" >"$work/docker.log" 2>&1 || { cat "$work/docker.log" >&2; fail "could not build the image with slipway"; }
+docker build --network host --build-arg VERSION=1.1.0 --target fetch -f "$work/context/Dockerfile.fixed" -t slipway-e2e-tool:1 "$work/context" >"$work/docker.log" 2>&1 || { cat "$work/docker.log" >&2; fail "could not build the image with slipway"; }
 kind load docker-image slipway-e2e-tool:1 --name "$cluster" >/dev/null || fail "could not load the image with slipway"
 kind load docker-image slipway-e2e-store:1 --name "$cluster" >/dev/null || fail "could not load mounted-store image"
 cat > "$work/init-config.json" <<EOF

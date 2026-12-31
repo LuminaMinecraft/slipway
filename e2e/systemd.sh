@@ -65,7 +65,7 @@ http.createServer((q,s)=>{if(q.headers.authorization!==`Bearer ${token}`){s.writ
 EOF
 mkdir -p "$work/store"
 printf '%s\n' "$token" >"$work/token"
-serve_store() { node "$work/store_server.js" "$work/store" "$work/token" "$storeport" >>"$work/store.log" 2>&1 & storepid=$!; sleep .5; }
+serve_store() { node "$work/store_server.js" "$work/store" "$work/token" "$storeport" >>"$work/store.log" 2>&1 & storepid=$!; for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$storeport/" && return; sleep .1; done; fail "the test store did not start"; }
 serve_store
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$storeport/web/channels/stable.json")" = 401 ] || fail "the store does not insist on its token"
 ship 1.0.0 first

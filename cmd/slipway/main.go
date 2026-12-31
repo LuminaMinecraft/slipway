@@ -38,7 +38,7 @@ On a server (all take -config FILE, default slipway.agent.json):
   check                              look for updates now
   rollback  [-app NAME]              go back to the previous version and block this one
   unblock   [-app NAME] -version V   allow a blocked version to be tried again
-  fetch     -to DIR                  verify and unpack without running (images, init containers)
+  fetch     -to DIR [-version V]     verify and unpack without running (images, init containers)
 
 Secrets come from the environment, or from a file named by the same variable plus _FILE:
   SLIPWAY_SIGNING_KEY   private key, needed to publish and promote
@@ -273,6 +273,12 @@ func server(ctx context.Context, cmd string, fs *flag.FlagSet, args []string) (i
 	case "fetch":
 		if *to == "" {
 			return 1, errors.New("-to is required")
+		}
+		if *v != "" {
+			if cfg.Service == nil {
+				return 1, errors.New("-version needs a service in the config; pin plugins there instead")
+			}
+			cfg.Service.Pin = *v
 		}
 		got, err := agent.Fetch(ctx, cfg, *to)
 		for name, m := range got {
