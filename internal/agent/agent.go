@@ -661,6 +661,10 @@ func (a *agent) notify(format string, args ...any) {
 // Fetch verifies and unpacks the current versions into to without running anything. It is for
 // image builds and init containers, where the platform does the restarting.
 func Fetch(ctx context.Context, cfg *Config, to string) (map[string]release.Manifest, error) {
+	if old, err := os.ReadDir(to); err == nil && len(old) > 0 {
+		// Mixing two versions would leave files behind that the new one no longer has.
+		return nil, fmt.Errorf("%s is not empty; fetch into a new folder and swap them", to)
+	}
 	res := cfg.stage(ctx, &State{Apps: map[string]*AppState{}}, false)
 	out := map[string]release.Manifest{}
 	for _, f := range cfg.follows() {

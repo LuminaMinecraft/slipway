@@ -18,3 +18,11 @@ jobs:
       - uses: actions/setup-go@v6
         with: { go-version-file: go.mod }
       - run: e2e/kubernetes.sh
+  systemd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: e2e/systemd.sh

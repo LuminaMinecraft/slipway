@@ -29,7 +29,7 @@ cd "$work/app"
 printf 'module app\ngo 1.22\n' > go.mod
 "$slipway" keygen -out "$work/key" >"$work/pub" 2>&1 || { echo "FAIL kubernetes: keygen failed" >&2; exit 1; }
 export SLIPWAY_SIGNING_KEY_FILE="$work/key"
-pub=$(sed -n 's/^public key:  *//p' "$work/pub")
+pub=$(grep -o 'slipway-pub-[^ ]*' "$work/pub")
 [ -n "$pub" ] || { echo "FAIL kubernetes: keygen did not print public key" >&2; exit 1; }
 cat > slipway.json <<'EOF'
 {"app":"web","store":"dir:store","build":[],"files":[{"from":"version.txt","to":"version.txt"},{"from":"server.js","to":"server.js"}],"run":{"command":["node","server.js"],"ready":{"http":"http://127.0.0.1:${PORT}/ready","timeout":"2s","hold":"0s"}}}

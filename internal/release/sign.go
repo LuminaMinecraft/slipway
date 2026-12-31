@@ -114,7 +114,7 @@ func decodeKey(s, prefix string, size int) ([]byte, error) {
 	}
 	b, err := base64.RawURLEncoding.DecodeString(rest)
 	if err != nil || len(b) != size {
-		return nil, errors.New("key is damaged")
+		return nil, errors.New("key is incomplete or has extra characters after it")
 	}
 	return b, nil
 }
