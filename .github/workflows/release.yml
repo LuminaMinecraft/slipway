@@ -1,0 +1,28 @@
+name: Release
+# Pushing a v* tag builds the binaries that servers download.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: go test ./...
+      - name: Build and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir out
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -ldflags "-s -w -X main.version=${TAG#v}" \
+              -o "out/slipway-${t%/*}-${t#*/}" ./cmd/slipway
+          done
+          (cd out && sha256sum slipway-* > SHA256SUMS && cat SHA256SUMS)
+          case "$TAG" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$TAG" out/* --verify-tag --generate-notes $pre

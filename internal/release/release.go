@@ -220,12 +220,16 @@ func check(re *regexp.Regexp, what, s string) error {
 	return nil
 }
 
-// ChannelFor guesses the channel from a version: 1.4.0-rc.1 is "rc", 1.4.0 is "stable".
+// ChannelFor guesses the channel from a version: 1.4.0-rc.1 is "rc", 1.4.0 is "stable". It
+// returns "" for a pre-release without a name, such as 1.4.0-1, which must not reach "stable".
 func ChannelFor(version string) string {
 	if m := labelRe.FindStringSubmatch(version); m != nil {
 		if c := lower(m[1]); CheckChannel(c) == nil {
 			return c
 		}
+	}
+	if m := semverRe.FindStringSubmatch(version); m != nil && m[4] != "" {
+		return ""
 	}
 	return "stable"
 }

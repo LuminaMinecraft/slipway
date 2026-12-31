@@ -29,7 +29,7 @@ it everywhere.
 | `slipway init -kind` | For | Updates |
 |---|---|---|
 | `service` | APIs, bots, workers, game servers | live, or on restart if `exclusive` |
-| `plugin` | files another program loads, such as Minecraft plugins | on the host's next restart |
+| `plugin` | files another program loads, such as Minecraft plugins | on the host's next restart, or right away with `"apply": "auto"` |
 | `library` | npm, crates.io, PyPI, Maven, Go modules | published to that registry; no server part |
 
 `init` recognises Go, Rust, Node, Bun, Python, Java, Kotlin, CMake and Make, and writes plain
@@ -62,20 +62,69 @@ command yourself.
 |---|---|
 | Linux server | [`deploy/slipway.service`](deploy/slipway.service) with [`deploy/web.json`](deploy/web.json) |
 | Pterodactyl / Pelican | Put `slipway` in the server folder and set the startup command to `./slipway run -config minecraft.json` ([example](deploy/minecraft.json)). Console and stop button pass through. |
-| Docker | slipway as entrypoint: [`deploy/Dockerfile`](deploy/Dockerfile), part A |
-| Kubernetes | Bake verified files into an image (part B) and let the Deployment roll out. Do not run `slipway run` there; Kubernetes already does that job. |
+| Docker | slipway as entrypoint: [`deploy/Dockerfile.self-updating`](deploy/Dockerfile.self-updating) |
+| Kubernetes | Bake verified files into an image with [`deploy/Dockerfile.fixed`](deploy/Dockerfile.fixed) and let the Deployment roll out. Do not run `slipway run` there; Kubernetes already does that job. |
 
-## Setting up
+The server also needs whatever the app needs to run, such as Node, Python or Java. Go, Rust, C, C++
+and compiled Bun apps bring everything with them.
 
-1. `slipway keygen`. Store the private key as the CI secret `SLIPWAY_SIGNING_KEY` and keep an
-   offline copy. Put the public key in each server's `keys`.
+## Try it on your own machine
+
+Install Go, then `go install github.com/LuminaMinecraft/slipway/cmd/slipway@latest`, or download a
+binary from the [releases](https://github.com/LuminaMinecraft/slipway/releases) and compare it with
+`SHA256SUMS`. In a project folder:
+
+```sh
+slipway keygen                    # prints where the private key is, and the public key
+export SLIPWAY_SIGNING_KEY_FILE=~/.config/slipway/signing.key
+slipway init                      # writes slipway.json; read it and fix what it got wrong
+slipway pack    -version 1.0.0
+slipway publish -version 1.0.0 -store dir:/tmp/store
+```
+
+Save this as `/tmp/agent.json`, with your app's name and your public key:
+
+```json
+{
+  "dir": "/tmp/server",
+  "store": "dir:/tmp/store",
+  "keys": ["slipway-pub-..."],
+  "service": { "app": "web" },
+  "listen": { "PORT": ":8080" },
+  "poll": "5s"
+}
+```
+
+Start it with `slipway run -config /tmp/agent.json` and open `localhost:8080`. Then change something,
+pack and publish `1.1.0`, and watch it switch. `slipway status`, `rollback` and
+`unblock -version 1.1.0` take the same `-config`.
+
+## Setting up for real
+
+1. Store the private key as the CI secret `SLIPWAY_SIGNING_KEY` and keep an offline copy. Put the
+   public key in each server's `keys`. **Never keep the private key inside a project folder.**
 2. Create a private repository that holds **only releases**, with one commit in it. Servers then
    never need access to source code.
 3. Make two fine-grained GitHub tokens for that repository: *Contents: write* for CI and
    *Contents: read* for servers.
 4. Copy [`deploy/release.yml`](deploy/release.yml) into your project.
 
-The store can also be `dir:/path`, or `https://...` for a web server that serves such a directory.
+## Server configuration
+
+| Key | Meaning | Default |
+|---|---|---|
+| `dir` | where slipway keeps releases and its state | required |
+| `data` | the app's own files; they survive every update | `<dir>/data` |
+| `store`, `keys` | where releases are, and whose signatures count | required |
+| `service` | `app`, `channel`, and `pin` to stay on one version | channel `stable` |
+| `run`, `plugins` | instead of `service`: a program you installed yourself, and what it loads | |
+| `listen` | variable name to public address. The app must listen on the private port it finds in that variable | |
+| `apply` | when an update needs a restart: `restart` waits for the next one, `auto` does it now | `restart` |
+| `poll` | how often to look for updates | `1m` |
+| `drain` | how long old connections may finish | `30s` |
+| `restart` | `on-failure`, `always` or `never` | `on-failure` |
+| `env` | variables for the app | |
+| `proxyProtocol` | pass on the visitor's address | `false` |
 
 ## Limits worth knowing
 
@@ -87,7 +136,8 @@ The store can also be `dir:/path`, or `https://...` for a web server that serves
   that holds it. To rotate: add the new
   public key to every server, put the old one in `oldKeys` in `slipway.json`, switch the CI
   secret, publish a new version to each channel, then remove the old key everywhere.
-- Someone who controls the store cannot forge or replay a release, but can hide new ones.
+- Someone who controls the store cannot forge a release. They can hide new ones, and can show a
+  brand-new server an older signed one, because it has no memory of a newer one yet.
 
 ## Developing
 

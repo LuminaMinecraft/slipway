@@ -17,6 +17,12 @@ jobs:
         with: { go-version-file: go.mod }
       - run: test -z "$(gofmt -l .)" && go vet ./...
       - run: go test -race ./...
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./
+      - run: slipway help
   ships:
     runs-on: ubuntu-latest
     strategy:
@@ -29,6 +35,9 @@ jobs:
         with: { go-version-file: go.mod }
       - if: matrix.what == 'bun'
         uses: oven-sh/setup-bun@v2
+      - if: matrix.what == 'java' || matrix.what == 'kotlin'
+        uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '21' }
       - run: go build -o slipway ./cmd/slipway
       - if: matrix.what != 'container' && matrix.what != 'chaos'
         run: e2e/language.sh ${{ matrix.what }}

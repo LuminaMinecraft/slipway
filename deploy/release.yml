@@ -20,7 +20,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
-      # Set up your language here, then put slipway on the PATH.
+      - uses: LuminaMinecraft/slipway@v0.1.0-rc.1
+      # Set up your language here if the runner does not have it.
       - run: slipway pack -target ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with: { name: "pack-${{ strategy.job-index }}", path: dist/slipway }
@@ -32,6 +33,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
         with: { path: dist/slipway, merge-multiple: true }
+      - uses: LuminaMinecraft/slipway@v0.1.0-rc.1
       - run: slipway publish
         env:
           SLIPWAY_SIGNING_KEY: ${{ secrets.SLIPWAY_SIGNING_KEY }}

@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/LuminaMinecraft/slipway/internal/release"
 )
 
 // File copies From (a path or glob inside the project) to To inside the release.
@@ -141,6 +143,9 @@ func add(tw *tar.Writer, e entry) (int64, error) {
 	}
 	if info.Mode()&0o111 != 0 {
 		h.Mode = 0o755
+	}
+	if release.IsPrivateKeyFile(e.src) {
+		return 0, errors.New("this is your private signing key; keep it outside the project")
 	}
 	h.Typeflag, h.Size = tar.TypeReg, info.Size()
 	if err := tw.WriteHeader(h); err != nil {

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // ownedFile records which release put a file into the data directory. slipway only ever
@@ -47,6 +49,13 @@ func (c *Config) pluginFiles(in Installed, to string) (map[string]string, error)
 	})
 }
 
+// conflictError means the server needs tidying up. The release is not to blame.
+type conflictError struct{ path string }
+
+func (e *conflictError) Error() string {
+	return e.path + " already exists and was not put there by this app; move it away first"
+}
+
 func (c *Config) checkConflicts(in Installed, to string) error {
 	owned, err := c.loadOwned()
 	if err != nil {
@@ -59,7 +68,7 @@ func (c *Config) checkConflicts(in Installed, to string) error {
 	for path := range files {
 		o, ours := owned[path]
 		if _, err := os.Lstat(filepath.Join(c.Data, path)); err == nil && (!ours || o.App != in.App) {
-			return fmt.Errorf("%s already exists and was not put there by this app; move it away first", filepath.Join(c.Data, path))
+			return &conflictError{filepath.Join(c.Data, path)}
 		}
 	}
 	return nil
@@ -95,6 +104,12 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 			if other, dup := next[path]; dup {
 				return fmt.Errorf("%s and %s both contain %s", other.App, p.App, path)
 			}
+			// Again, right before writing: the release may have been downloaded hours ago.
+			if _, err := root.Lstat(path); err == nil {
+				if _, ours := owned[path]; !ours {
+					return &conflictError{filepath.Join(c.Data, path)}
+				}
+			}
 			next[path], src[path] = ownedFile{p.App, in.ID}, from
 		}
 	}
@@ -129,6 +144,7 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 			return err
 		}
 	}
+	syscall.Sync() // the files must be on disk before the list says they are
 	return writeJSON(c.ownedPath(), next)
 }
 
@@ -141,14 +157,17 @@ func place(root *os.Root, src, dst string) error {
 	if err := root.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	tmp := dst + ".slipway-tmp"
-	out, err := root.Create(tmp)
+	tmp := filepath.Join(filepath.Dir(dst), fmt.Sprintf(".slipway-%016x", rand.Uint64()))
+	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
 	_, err = io.Copy(out, in)
-	if err := errors.Join(err, out.Close()); err != nil {
-		return err
+	if err = errors.Join(err, out.Close()); err == nil {
+		err = root.Rename(tmp, dst)
 	}
-	return root.Rename(tmp, dst)
+	if err != nil {
+		root.Remove(tmp)
+	}
+	return err
 }

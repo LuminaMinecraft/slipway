@@ -55,6 +55,8 @@ type Config struct {
 	keys   []ed25519.PublicKey
 	stores map[string]store.Reader
 	hook   string
+
+	hasToken bool
 }
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -125,6 +127,7 @@ func (c *Config) prepare() (err error) {
 	if err != nil {
 		return err
 	}
+	c.hasToken = token != ""
 	if c.hook, err = Secret("SLIPWAY_WEBHOOK"); err != nil {
 		return err
 	}

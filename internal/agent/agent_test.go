@@ -466,9 +466,10 @@ func TestStageRefuses(t *testing.T) {
 	}
 
 	newPointer, _ := f.st.Pointer(ctx, "web", "stable")
-	f.st.SetPointer(ctx, "web", "stable", 0, oldPointer)
+	pointerFile := filepath.Join(string(f.st), "web/channels/stable.json")
+	os.WriteFile(pointerFile, oldPointer, 0o644)
 	refuse("replayed pointer", "back in time")
-	f.st.SetPointer(ctx, "web", "stable", 0, newPointer)
+	os.WriteFile(pointerFile, newPointer, 0o644)
 
 	archives, _ := filepath.Glob(filepath.Join(string(f.st), "web/releases/2/*.tar.gz"))
 	good, _ := os.ReadFile(archives[0])
@@ -516,7 +517,7 @@ func TestProxyProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.ln.Close()
-	p.swap(app.Addr().String())
+	p.swap(app.Addr().String(), nil)
 	c, _ := net.Dial("tcp", p.ln.Addr().String())
 	defer c.Close()
 	want := fmt.Sprintf("PROXY TCP4 127.0.0.1 127.0.0.1 %d %d\r\n", c.LocalAddr().(*net.TCPAddr).Port, p.ln.Addr().(*net.TCPAddr).Port)

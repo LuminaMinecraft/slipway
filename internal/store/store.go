@@ -3,6 +3,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,13 +13,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 var (
 	ErrNotFound = errors.New("not found")
 	ErrExists   = errors.New("version is already published")
+	// ErrConflict means somebody else moved the channel first: read it again and decide again.
+	ErrConflict = errors.New("the channel was changed by someone else at the same time")
 )
 
 const maxDocument = 4 << 20
@@ -31,10 +36,11 @@ type Reader interface {
 }
 
 // Store can also publish. Publish must be all-or-nothing and must never replace a version.
+// SetPointer must fail with ErrConflict unless the current pointer is still old (nil for none).
 type Store interface {
 	Reader
 	Publish(ctx context.Context, app, version string, manifest []byte, files []string) error
-	SetPointer(ctx context.Context, app, channel string, seq int64, data []byte) error
+	SetPointer(ctx context.Context, app, channel string, old []byte, seq int64, data []byte) error
 }
 
 // Open understands "github:owner/repo", "dir:/path" and, read-only, "https://host/path".
@@ -121,10 +127,25 @@ func (d Dir) Publish(_ context.Context, app, version string, manifest []byte, fi
 	return os.Rename(tmp, final)
 }
 
-func (d Dir) SetPointer(_ context.Context, app, channel string, _ int64, data []byte) error {
+func (d Dir) SetPointer(ctx context.Context, app, channel string, old []byte, _ int64, data []byte) error {
 	dir := filepath.Join(string(d), app, "channels")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lock.Close() // also releases the lock
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	now, err := d.Pointer(ctx, app, channel)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if !bytes.Equal(now, old) {
+		return ErrConflict
 	}
 	tmp := filepath.Join(dir, "."+channel+".tmp")
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
@@ -226,18 +247,50 @@ func send(ctx context.Context, c *http.Client, method, url, token string, header
 		return nil, err
 	}
 	resp.Body = &idleBody{ReadCloser: resp.Body, cancel: cancel, timer: time.AfterFunc(idleTimeout, cancel)}
-	if resp.StatusCode/100 == 2 {
+	if resp.StatusCode/100 == 2 || resp.StatusCode == http.StatusNotModified {
 		return resp, nil
 	}
 	defer resp.Body.Close()
-	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1000))
+	if until := limitedUntil(resp); !until.IsZero() {
+		return nil, &rateLimited{until}
+	}
 	switch resp.StatusCode {
+	case http.StatusUnprocessableEntity:
+		if bytes.Contains(msg, []byte("already_exists")) {
+			return nil, fmt.Errorf("%s %s: %w", method, req.URL.Path, ErrConflict)
+		}
 	case http.StatusNotFound:
 		return nil, fmt.Errorf("%s %s: %w", method, req.URL.Path, ErrNotFound)
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return nil, fmt.Errorf("%s %s: HTTP %d, check the token and its permissions: %s", method, req.URL.Path, resp.StatusCode, msg)
 	}
 	return nil, fmt.Errorf("%s %s: HTTP %d: %s", method, req.URL.Path, resp.StatusCode, msg)
+}
+
+// rateLimited says when the server will answer again.
+type rateLimited struct{ until time.Time }
+
+func (e *rateLimited) Error() string {
+	return "rate limit reached; trying again after " + e.until.Format(time.TimeOnly)
+}
+
+func limitedUntil(resp *http.Response) time.Time {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return time.Time{}
+	}
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+		return time.Now().Add(time.Duration(s) * time.Second)
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		if s, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			return time.Unix(s, 0)
+		}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return time.Now().Add(time.Minute)
+	}
+	return time.Time{}
 }
 
 type idleBody struct {

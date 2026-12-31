@@ -38,6 +38,7 @@ type instance struct {
 	logged  atomic.Bool   // ready.log has matched
 	done    chan struct{} // closed once the process has ended
 	code    int
+	ready   chan struct{} // closed by watchReady
 }
 
 var varRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -61,7 +62,7 @@ func expand(s string, env map[string]string) (string, error) {
 
 // launch starts the program described by set. Each copy gets its own private ports.
 func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, error) {
-	i := &instance{set: set, ports: map[string]string{}, done: make(chan struct{})}
+	i := &instance{set: set, ports: map[string]string{}, done: make(chan struct{}), ready: make(chan struct{})}
 	home := c.Data
 	if c.Service != nil {
 		in := set[c.Service.App]
@@ -158,6 +159,12 @@ func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, err
 	if i.stdin, err = i.cmd.StdinPipe(); err != nil {
 		return nil, err
 	}
+	held, err := c.lockApp(c.alone(i.run.Exclusive), i.run.Stop.Timeout.Or(30*time.Second))
+	if err != nil {
+		return nil, err
+	}
+	defer held.Close() // the app keeps its own copy
+	i.cmd.ExtraFiles = []*os.File{held}
 	started := make(chan error)
 	go func() {
 		// Linux ties dieWithParent to the thread that starts the app, so that thread must live
@@ -178,9 +185,12 @@ func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, err
 		}
 		close(i.done)
 	}()
-	if err := <-started; err != nil {
+	if err := <-started; errors.Is(err, exec.ErrNotFound) {
+		return nil, fmt.Errorf("%w; install it on this server, then run slipway unblock", err)
+	} else if err != nil {
 		return nil, err
 	}
+	recordApp(held, i.cmd.Process.Pid)
 	return i, nil
 }
 
@@ -266,8 +276,8 @@ func (i *instance) waitExit(d time.Duration) bool {
 	}
 }
 
-// await returns nil once the app is ready. With hold it must also survive the hold time.
-func (i *instance) await(ctx context.Context, hold bool) error {
+// await returns nil once the app is ready and has then survived the hold time.
+func (i *instance) await(ctx context.Context) error {
 	timeout := i.run.Ready.Timeout.Or(60 * time.Second)
 	deadline := time.After(timeout)
 	tick := time.NewTicker(200 * time.Millisecond)
@@ -285,12 +295,12 @@ func (i *instance) await(ctx context.Context, hold bool) error {
 			return ctx.Err()
 		case <-i.done:
 		case <-deadline:
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				err = fmt.Errorf("%w (does the app listen on the port it is given in its environment?)", err)
+			}
 			return fmt.Errorf("not ready after %s: %w", timeout, err)
 		case <-tick.C:
 		}
-	}
-	if !hold {
-		return nil
 	}
 	select {
 	case <-ctx.Done():
@@ -299,6 +309,23 @@ func (i *instance) await(ctx context.Context, hold bool) error {
 		return fmt.Errorf("became ready, then exited with code %d", i.code)
 	case <-time.After(i.run.Ready.Hold.Or(5 * time.Second)):
 		return nil
+	}
+}
+
+// watchReady keeps checking, for as long as it takes, and closes ready on success.
+func (i *instance) watchReady(ctx context.Context) {
+	for {
+		if i.check(ctx) == nil && !i.exited() {
+			close(i.ready)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-i.done:
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 }
 
@@ -379,15 +406,21 @@ func (w *watcher) Write(p []byte) (int, error) {
 // console forwards what is typed into slipway to whichever copy of the app is current, so a
 // panel's console and stop command keep working.
 type console struct {
-	mu sync.Mutex
-	to io.Writer
+	mu    sync.Mutex
+	to    io.Writer
+	early []byte // typed while no app was running, e.g. "stop" during a download
 }
 
 func (c *console) attach(i *instance) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.to = nil; i != nil {
-		c.to = i.stdin
+	if c.to = nil; i == nil {
+		return
+	}
+	c.to = i.stdin
+	if len(c.early) > 0 {
+		go c.to.Write(c.early) // may block if the app never reads
+		c.early = nil
 	}
 }
 
@@ -398,6 +431,9 @@ func (c *console) forward(in io.Reader) {
 		if n > 0 {
 			c.mu.Lock()
 			to := c.to
+			if to == nil && len(c.early)+n <= len(buf) {
+				c.early = append(c.early, buf[:n]...)
+			}
 			c.mu.Unlock()
 			if to != nil {
 				to.Write(buf[:n])
