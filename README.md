@@ -142,3 +142,7 @@ pack and publish `1.1.0`, and watch it switch. `slipway status`, `rollback` and
 ## Developing
 
 `go test -race ./...` runs the unit tests. `e2e/language.sh rust` ships a real app in that language.
+
+## License
+
+[MIT](LICENSE)
