@@ -57,12 +57,12 @@ EOF
   docker build --network host -f "$work/context/Dockerfile.fixed" -t "slipway-e2e:$version" "$work/context" >"$work/docker.log" 2>&1 || { cat "$work/docker.log" >&2; fail "image build failed for $version"; }
   kind load docker-image "slipway-e2e:$version" --name "$cluster" >/dev/null || fail "could not load $version image into kind"
 }
+kind create cluster --name "$cluster" --image kindest/node:v1.31.4 --wait 60s >"$work/kind.log" 2>&1 || { cat "$work/kind.log" >&2; fail "kind cluster creation failed"; }
 ship 1.0.0
 python3 -m http.server 8765 --bind 127.0.0.1 --directory "$work/store" >"$work/http.log" 2>&1 & store_pid=$!
 for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8765/web/channels/stable.json >/dev/null 2>&1 && break; sleep .1; done
 build_image 1.0.0
 echo 'ok   kubernetes: published 1.0.0 and built verified fixed image with build-time store access'
-kind create cluster --name "$cluster" --image kindest/node:v1.31.4 --wait 60s >"$work/kind.log" 2>&1 || { cat "$work/kind.log" >&2; fail "kind cluster creation failed"; }
 kubectl create namespace slipway >/dev/null
 cat > "$work/deploy.yaml" <<'EOF'
 apiVersion: apps/v1

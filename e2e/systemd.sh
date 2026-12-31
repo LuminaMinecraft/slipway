@@ -29,7 +29,7 @@ command -v go >/dev/null || fail "Go is required"
 command -v node >/dev/null || fail "Node is required"
 command -v curl >/dev/null || fail "curl is required"
 sudo -n true || fail "passwordless sudo is required"
-case "$(systemctl is-system-running 2>/dev/null || true)" in running|degraded) ;; *) false ;; esac || fail "systemd must be running"
+case "$(systemctl is-system-running 2>/dev/null || true)" in running|degraded|starting|initializing) ;; *) false ;; esac || fail "systemd must be running"
 [ ! -e "$unit" ] && [ ! -e /etc/web.json ] && [ ! -e /etc/web.env ] && [ ! -e /usr/local/bin/slipway ] && [ ! -e /var/lib/web ] || fail "web service paths already exist; refusing to overwrite them"
 mkdir -p "$work/app"
 if [ ! -x "$slipway" ]; then CGO_ENABLED=0 go build -C "$root" -o "$work/slipway" ./cmd/slipway || fail "build failed"; slipway="$work/slipway"; fi
