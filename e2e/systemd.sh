@@ -108,7 +108,7 @@ while time.monotonic()<end:
    r.read()
  except Exception as e:bad.append(str(e))
  n+=1;time.sleep(.025)
-open(sys.argv[2],'w').write(f"{n} {len(bad)}")
+open(sys.argv[2],'w').write(f"{n} {len(bad)}\n")
 PY
 python3 "$work/load.py" "http://127.0.0.1:$port/" "$work/load.out" & loadpid=$!
 sleep .5
