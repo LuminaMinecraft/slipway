@@ -1,10 +1,13 @@
 package agent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/LuminaMinecraft/slipway/internal/release"
 )
 
 func TestAppOnIPv6Loopback(t *testing.T) {
@@ -95,5 +98,30 @@ func TestPluginOutlivesItsRelease(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if b, _ := os.ReadFile(jar); string(b) != "ok" {
 		t.Errorf("the plugin is gone: %q", b)
+	}
+}
+
+func TestDamagedPluginListIsNoObstacle(t *testing.T) {
+	t.Parallel()
+	c := script(t, "", release.Ready{}).cfg
+	in := Installed{App: "p", Version: "1", ID: "1"}
+	put(t, c, in, "a.jar", "one")
+	sync := func(in Installed) {
+		t.Helper()
+		if err := errors.Join(c.checkConflicts(in, "."), c.syncPlugins(map[string]Installed{"p": in}, t.Logf)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync(in)
+	os.WriteFile(c.ownedPath(), []byte("{"), 0o644)
+	sync(in)
+	os.WriteFile(c.ownedPath(), []byte("null"), 0o644)
+	os.WriteFile(c.ownedPath()+".backup", nil, 0o644)
+	sync(in)
+	two := Installed{App: "p", Version: "2", ID: "2"}
+	put(t, c, two, "b.jar", "two")
+	sync(two)
+	if left, _ := filepath.Glob(filepath.Join(c.Data, "*.jar")); len(left) != 1 || filepath.Base(left[0]) != "b.jar" {
+		t.Errorf("the server would load %q", left)
 	}
 }

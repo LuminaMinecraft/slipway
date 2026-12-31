@@ -75,6 +75,14 @@ func testApp() {
 			w.(http.Flusher).Flush()
 			time.Sleep(1500 * time.Millisecond)
 		}
+		if r.URL.Path == "/stream" { // 40 lines over two seconds
+			for i := range 40 {
+				fmt.Fprintf(w, "%d\n", i)
+				w.(http.Flusher).Flush()
+				time.Sleep(50 * time.Millisecond)
+			}
+			return
+		}
 		if r.URL.Path == "/die" {
 			os.Exit(6)
 		}
@@ -85,6 +93,11 @@ func testApp() {
 		fmt.Fprint(w, os.Getenv("RELEASE_VERSION"))
 	})
 	fmt.Println("ready to serve")
+	if p := os.Getenv("ADMIN_PORT"); p != "" {
+		go http.ListenAndServe("127.0.0.1:"+p, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "admin "+os.Getenv("RELEASE_VERSION"))
+		}))
+	}
 	host := "127.0.0.1"
 	if string(mode) == "ipv6" {
 		host = "[::1]"

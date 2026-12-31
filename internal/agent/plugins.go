@@ -27,15 +27,36 @@ func (o ownedFile) same(b ownedFile) bool { return o.App == b.App && o.ID == b.I
 func (c *Config) ownedPath() string { return filepath.Join(c.Dir, "plugins.json") }
 
 func (c *Config) loadOwned() (map[string]ownedFile, error) {
-	out := map[string]ownedFile{}
-	b, err := os.ReadFile(c.ownedPath())
+	for _, path := range []string{c.ownedPath(), c.ownedPath() + ".backup"} {
+		b, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]ownedFile{}
+		if json.Unmarshal(b, &out) == nil && out != nil {
+			return out, nil
+		}
+	}
+	// Nothing usable. Files that match a release are still recognised by their contents.
+	return map[string]ownedFile{}, nil
+}
+
+func (c *Config) saveOwned(owned map[string]ownedFile) error {
+	return errors.Join(writeJSON(c.ownedPath(), owned), writeJSON(c.ownedPath()+".backup", owned))
+}
+
+// foreign reports whether path exists in the data directory without being ours. A file with the
+// very contents we would write is no conflict, whoever put it there.
+func foreign(root fs.FS, path, src string) bool {
+	now, _, err := sumFile(root, path)
 	if errors.Is(err, os.ErrNotExist) {
-		return out, nil
+		return false
 	}
-	if err != nil {
-		return nil, err
-	}
-	return out, json.Unmarshal(b, &out)
+	released, _, err2 := sumFile(os.DirFS(filepath.Dir(src)), filepath.Base(src))
+	return err != nil || err2 != nil || now != released
 }
 
 // pluginFiles maps data-directory paths to the files of one release.
@@ -70,9 +91,8 @@ func (c *Config) checkConflicts(in Installed, to string) error {
 	if err != nil {
 		return err
 	}
-	for path := range files {
-		o, ours := owned[path]
-		if _, err := os.Lstat(filepath.Join(c.Data, path)); err == nil && (!ours || o.App != in.App) {
+	for path, src := range files {
+		if o, ours := owned[path]; (!ours || o.App != in.App) && foreign(os.DirFS(c.Data), path, src) {
 			return &conflictError{filepath.Join(c.Data, path)}
 		}
 	}
@@ -122,10 +142,8 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 				return fmt.Errorf("%s and %s both contain %s", other.App, p.App, path)
 			}
 			// Again, right before writing: the release may have been downloaded hours ago.
-			if _, err := root.Lstat(path); err == nil {
-				if _, ours := owned[path]; !ours {
-					return &conflictError{filepath.Join(c.Data, path)}
-				}
+			if _, ours := owned[path]; !ours && foreign(root.FS(), path, from) {
+				return &conflictError{filepath.Join(c.Data, path)}
 			}
 			next[path], src[path] = ownedFile{App: p.App, ID: in.ID}, from
 		}
@@ -143,7 +161,7 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 			all[path] = ownedFile{App: o.App}
 		}
 	}
-	if err := writeJSON(c.ownedPath(), all); err != nil {
+	if err := c.saveOwned(all); err != nil {
 		return err
 	}
 	for path := range all {
@@ -220,7 +238,7 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 	if err := flush(written); err != nil {
 		return err
 	}
-	return writeJSON(c.ownedPath(), next)
+	return c.saveOwned(next)
 }
 
 // sumFile hashes a file and tells whether it looks like text.

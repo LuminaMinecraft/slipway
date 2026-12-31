@@ -1,0 +1,20 @@
+name: Real environments
+# Slower tests against the systems that slipway is really used with.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: environments-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  kubernetes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod }
+      - run: e2e/kubernetes.sh
