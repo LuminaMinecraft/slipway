@@ -15,9 +15,11 @@ One static binary for Linux and macOS, no dependencies.
    exact files you already tested: `slipway promote -version 1.4.0-rc.1 -channel stable`.
 4. Each server notices within a minute, checks signature and hashes, and starts the new version
    **next to** the old one.
-5. **Ready?** New connections move over, open ones finish on the old version, then it stops.
+5. **Ready?** New connections move over. Open ones get up to `drain` (30 seconds) to finish on the
+   old version, then it stops.
 6. **Not ready?** Nobody was ever sent to it. The version is blocked and you get a message.
-7. **Crashes later?** Three crashes in the first 10 minutes also send it back.
+7. **Crashes later?** Three crashes in the first 10 minutes also block it, and the previous version
+   comes back.
 
 Publishing never moves a channel to an older version, so re-running an old CI job is harmless.
 
@@ -28,7 +30,7 @@ it everywhere.
 
 | `slipway init -kind` | For | Updates |
 |---|---|---|
-| `service` | APIs, bots, workers, game servers | live, or on restart if `exclusive` |
+| `service` | APIs, bots, workers, game servers | live if the server config has `listen` and the app is not `exclusive`; otherwise on the next restart, or right away with `"apply": "auto"` |
 | `plugin` | files another program loads, such as Minecraft plugins | on the host's next restart, or right away with `"apply": "auto"` |
 | `library` | npm, crates.io, PyPI, Maven, Go modules | published to that registry; no server part |
 
