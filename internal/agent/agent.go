@@ -112,7 +112,9 @@ func (a *agent) loop(ctx context.Context) (int, error) {
 	for ctx.Err() == nil {
 		switch {
 		case a.st.Trial != nil && a.mayApply() && (a.cur == nil || a.drained()):
-			a.try(ctx)
+			if code, final := a.try(ctx); final {
+				return code, nil
+			}
 			continue
 		case a.cur == nil && a.runnable() && !time.Now().Before(a.retryAt):
 			if a.resume(ctx); a.cur == nil && a.cfg.Restart == "never" {
@@ -263,15 +265,16 @@ func (a *agent) mayApply() bool {
 	return a.cur == nil || a.cfg.Apply == "auto" || a.st.Trial.Force || a.st.Trial.Solo || a.live()
 }
 
-// try starts the trial and keeps it only if it proves itself.
-func (a *agent) try(ctx context.Context) {
+// try starts the trial and keeps it only if it proves itself. final means that a person stopped
+// the app meanwhile, so slipway should stop too.
+func (a *agent) try(ctx context.Context) (code int, final bool) {
 	a.waitDrain()
 	t, set, live := a.st.Trial, a.next(), a.live()
 	for _, p := range a.cfg.Plugins { // before stopping anything
 		if in, ok := t.Set[p.App]; ok {
 			if err := a.cfg.checkConflicts(in, p.To); err != nil {
 				a.setAside(err)
-				return
+				return 0, false
 			}
 		}
 	}
@@ -282,7 +285,7 @@ func (a *agent) try(ctx context.Context) {
 	if !a.save() {
 		// Without a record of the attempt a bad release could not be caught after a crash.
 		a.st.Trial = nil
-		return
+		return 0, false
 	}
 	a.log.Printf("trying %s", describe(t.Set))
 	if !live {
@@ -300,7 +303,14 @@ func (a *agent) try(ctx context.Context) {
 		}
 		t.Attempts = 0
 		a.save()
-		return
+		return 0, false
+	}
+	if err != nil && inst != nil && !live && inst.exited() && a.console.stopped(inst) {
+		a.console.attach(nil)
+		t.Attempts = 0 // it never got the chance to prove itself
+		a.save()
+		a.log.Printf("the app was stopped by hand while %s was starting", describe(t.Set))
+		return inst.code, a.cfg.Restart != "always"
 	}
 	if err != nil {
 		if inst != nil {
@@ -308,12 +318,13 @@ func (a *agent) try(ctx context.Context) {
 		}
 		if conflict := (*conflictError)(nil); errors.As(err, &conflict) {
 			a.setAside(err)
-			return
+			return 0, false
 		}
 		a.failTrial(err)
-		return
+		return 0, false
 	}
 	a.passTrial(inst, live)
+	return 0, false
 }
 
 // setAside drops a trial without blaming the release. The regular check picks it up again once
@@ -447,10 +458,11 @@ func (a *agent) late() {
 func (a *agent) ended() (code int, final bool) {
 	code = a.cur.code
 	uptime := time.Since(a.cur.started)
+	byHand := a.console.stopped(a.cur)
 	a.route(nil)
 	a.console.attach(nil)
 	a.cur = nil
-	if a.cfg.Restart == "never" || a.cfg.Restart != "always" && code == 0 {
+	if a.cfg.Restart == "never" || a.cfg.Restart != "always" && (code == 0 || byHand) {
 		a.log.Printf("the app stopped with code %d", code)
 		return code, true
 	}

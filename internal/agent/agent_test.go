@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,8 @@ func testApp() {
 	switch string(mode) {
 	case "exit":
 		os.Exit(3)
+	case "exit-0":
+		os.Exit(0)
 	case "hang":
 		time.Sleep(time.Hour)
 	case "crash-1s":
@@ -59,7 +62,8 @@ func testApp() {
 		for {
 			n, err := os.Stdin.Read(b)
 			if strings.Contains(string(b[:n]), "stop") {
-				os.Exit(0)
+				code, _ := strconv.Atoi(os.Getenv("STOP_CODE"))
+				os.Exit(code)
 			}
 			if err != nil {
 				return

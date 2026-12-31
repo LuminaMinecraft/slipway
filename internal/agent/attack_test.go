@@ -314,15 +314,43 @@ func TestHalfClosedConnectionStillDelivers(t *testing.T) {
 	}
 }
 
-// A panel's stop button must work even while the first download is still going.
+// A panel's stop button must work while the first download is still going, and pressing it says
+// nothing about the release.
 func TestStopTypedBeforeTheAppRuns(t *testing.T) {
+	t.Parallel()
+	for name, run := range map[string]func(*release.Run){
+		"clean exit":          func(*release.Run) {},
+		"odd exit after stop": func(r *release.Run) { r.Stop.Stdin, r.Env = "stop", map[string]string{"STOP_CODE": "7"} },
+	} {
+		f := setup(t)
+		r := appRun()
+		run(r)
+		f.publish("web", "1", map[string]string{"mode": ""}, r, "stable")
+		c := f.config(Config{})
+		proc := f.start(c, strings.NewReader("stop\n"))
+		select {
+		case <-proc.done:
+		case <-time.After(8 * time.Second):
+			t.Errorf("%s: an early stop was lost", name)
+		}
+		if why := f.state(c).app("web").Bad["1"]; why != "" {
+			t.Errorf("%s: the release was blamed: %s", name, why)
+		}
+		proc.stop()
+		f.start(c, nil)
+		f.serves("1")
+	}
+}
+
+// A release that ends by itself is broken, however politely it does so.
+func TestCleanExitDuringTrialIsAFailure(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
 	f.service("1", "")
-	r := f.start(f.config(Config{}), strings.NewReader("stop\n"))
-	select {
-	case <-r.done:
-	case <-time.After(8 * time.Second):
-		t.Error("an early stop was lost")
-	}
+	c := f.config(Config{})
+	f.start(c, nil)
+	f.serves("1")
+	f.service("2", "exit-0")
+	f.blocked(c, "web", "2")
+	f.serves("1")
 }
