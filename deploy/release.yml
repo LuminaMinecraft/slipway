@@ -1,0 +1,38 @@
+# Copy to .github/workflows/release.yml in a project that has a slipway.json.
+# Push v1.4.0-rc.1 to ship to "rc", v1.4.0 to ship to "stable".
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  pack:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: linux/amd64 }
+          - { runner: ubuntu-24.04-arm, target: linux/arm64 }
+          # For portable apps (plain JS, Python, JARs) keep one entry with target: any
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      # Set up your language here, then put slipway on the PATH.
+      - run: slipway pack -target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with: { name: "pack-${{ strategy.job-index }}", path: dist/slipway }
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    environment: release # add required reviewers here to approve each release by hand
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with: { path: dist/slipway, merge-multiple: true }
+      - run: slipway publish
+        env:
+          SLIPWAY_SIGNING_KEY: ${{ secrets.SLIPWAY_SIGNING_KEY }}
+          SLIPWAY_TOKEN: ${{ secrets.SLIPWAY_TOKEN }}

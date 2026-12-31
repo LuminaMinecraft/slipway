@@ -1,0 +1,7 @@
+{
+  "dir": "/var/lib/web",
+  "store": "github:YOUR-ORG/releases",
+  "keys": ["slipway-pub-REPLACE-ME"],
+  "service": { "app": "web", "channel": "stable" },
+  "listen": { "PORT": ":8080" }
+}

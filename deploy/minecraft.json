@@ -1,0 +1,15 @@
+{
+  "dir": ".slipway",
+  "data": ".",
+  "store": "github:YOUR-ORG/releases",
+  "keys": ["slipway-pub-REPLACE-ME"],
+  "run": {
+    "command": ["java", "-Xmx${SERVER_MEMORY}M", "-jar", "paper.jar", "nogui"],
+    "cwd": "data",
+    "ready": { "log": "Done \\(.*\\)! For help", "timeout": "5m", "hold": "10s" },
+    "stop": { "stdin": "stop", "timeout": "60s" }
+  },
+  "plugins": [
+    { "app": "shop", "channel": "stable", "to": "plugins" }
+  ]
+}

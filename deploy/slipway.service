@@ -1,0 +1,22 @@
+# /etc/systemd/system/web.service
+[Unit]
+Description=web, kept up to date by slipway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=web
+StateDirectory=web
+# SLIPWAY_TOKEN=..., SLIPWAY_WEBHOOK=... and the app's own secrets; chmod 600, owned by root
+EnvironmentFile=/etc/web.env
+ExecStart=/usr/local/bin/slipway run -config /etc/web.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
