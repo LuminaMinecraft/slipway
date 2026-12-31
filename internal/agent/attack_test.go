@@ -2,6 +2,7 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -353,4 +354,23 @@ func TestCleanExitDuringTrialIsAFailure(t *testing.T) {
 	f.service("2", "exit-0")
 	f.blocked(c, "web", "2")
 	f.serves("1")
+}
+
+func TestFlushTree(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for i := range 2000 { // about the size of a small node_modules
+		p := filepath.Join(dir, fmt.Sprint(i%100), fmt.Sprint(i))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, make([]byte, 3000), 0o644)
+	}
+	os.Symlink("nowhere", filepath.Join(dir, "dangling"))
+	begin := time.Now()
+	if err := flushTree(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("2000 files flushed in %s", time.Since(begin).Round(time.Millisecond))
+	if err := flush([]string{filepath.Join(dir, "missing")}); err == nil {
+		t.Error("a failed flush was not reported")
+	}
 }

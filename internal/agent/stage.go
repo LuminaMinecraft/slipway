@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/LuminaMinecraft/slipway/internal/bundle"
 	"github.com/LuminaMinecraft/slipway/internal/release"
@@ -157,7 +156,9 @@ func (c *Config) install(ctx context.Context, f *Follow, m release.Manifest) (*I
 		return nil, err
 	}
 	// Without this, a power cut could leave an installed release with empty files.
-	syscall.Sync()
+	if err := flushTree(tmp); err != nil {
+		return nil, err
+	}
 	return in, rename(tmp, c.home(*in))
 }
 

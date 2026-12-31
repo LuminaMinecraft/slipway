@@ -9,7 +9,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 // ownedFile records which release put a file into the data directory. slipway only ever
@@ -144,7 +143,20 @@ func (c *Config) syncPlugins(set map[string]Installed) error {
 			return err
 		}
 	}
-	syscall.Sync() // the files must be on disk before the list says they are
+	// The files must be on disk before the list says they are.
+	var written []string
+	folders := map[string]bool{}
+	for path := range next {
+		full := filepath.Join(c.Data, path)
+		written = append(written, full)
+		folders[filepath.Dir(full)] = true
+	}
+	for dir := range folders {
+		written = append(written, dir)
+	}
+	if err := flush(written); err != nil {
+		return err
+	}
 	return writeJSON(c.ownedPath(), next)
 }
 

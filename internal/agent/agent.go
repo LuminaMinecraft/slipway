@@ -18,6 +18,10 @@ import (
 	"github.com/LuminaMinecraft/slipway/internal/release"
 )
 
+// maxAttempts is how often a trial may be cut short by slipway's own death before the release
+// is held responsible.
+const maxAttempts = 3
+
 type agent struct {
 	cfg *Config
 	st  *State
@@ -74,8 +78,14 @@ func Run(ctx context.Context, cfg *Config, stdin io.Reader, out io.Writer) (int,
 	if stdin != nil {
 		go a.console.forward(stdin)
 	}
-	if t := st.Trial; t != nil && t.Attempts >= 2 {
-		a.failTrial(errors.New("slipway itself was killed twice while starting it"))
+	if t := st.Trial; t != nil && t.Attempts >= maxAttempts {
+		// Perhaps the release takes the whole machine down. But without a version to go back
+		// to, giving up would only guarantee that nothing ever runs.
+		if a.runnable() {
+			a.failTrial(fmt.Errorf("slipway itself was killed %d times while starting it", maxAttempts))
+		} else {
+			t.Attempts = 0
+		}
 	}
 	a.boot(ctx)
 	code, err := a.loop(ctx)

@@ -422,13 +422,13 @@ func TestKilledDuringTrialIsCaught(t *testing.T) {
 	f.serves("1")
 	r.stop()
 	f.service("2", "")
-	// Pretend slipway died twice in the middle of starting version 2.
+	// Pretend slipway kept dying in the middle of starting version 2.
 	st := f.state(c)
 	in, _, err := c.stageOne(context.Background(), st, c.Service)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.Trial = &Trial{Set: map[string]Installed{"web": *in}, Attempts: 2}
+	st.Trial = &Trial{Set: map[string]Installed{"web": *in}, Attempts: maxAttempts}
 	st.save(c.Dir)
 	f.start(c, nil)
 	f.serves("1")
@@ -545,4 +545,20 @@ func TestConfigRejects(t *testing.T) {
 			t.Errorf("%s was accepted", name)
 		}
 	}
+}
+
+func TestOnlyVersionIsNeverGivenUp(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.service("1", "")
+	c := f.config(Config{})
+	st := &State{Apps: map[string]*AppState{}}
+	in, _, err := c.stageOne(context.Background(), st, c.Service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Trial = &Trial{Set: map[string]Installed{"web": *in}, Attempts: maxAttempts}
+	st.save(c.Dir)
+	f.start(c, nil)
+	f.serves("1")
 }
