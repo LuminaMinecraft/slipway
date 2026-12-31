@@ -51,6 +51,7 @@ build_probe() {
   rm -rf "$work/plugin/classes"
   mkdir -p "$work/plugin/classes"
   cat >"$work/plugin/src/Probe.java" <<JAVA
+package probe;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.plugin.Plugin;
@@ -65,7 +66,7 @@ public final class Probe {
 JAVA
 javac --release 21 -proc:none -cp "$work/plugin/deps/velocity-api.jar" -d "$work/plugin/classes" "$work/plugin/src/Probe.java" \
   >>"$work/build.log" 2>&1 || fail 'could not compile the Velocity probe plugin'
-printf '{"id":"slipway-probe","name":"Slipway Probe","version":"%s","main":"Probe"}\n' "$version" \
+printf '{"id":"slipway-probe","name":"Slipway Probe","version":"%s","main":"probe.Probe"}\n' "$version" \
   >"$work/plugin/classes/velocity-plugin.json"
 python3 - "$work/plugin/classes" "$work/plugin/probe-$version.jar" <<'PY'
 import pathlib, sys, zipfile

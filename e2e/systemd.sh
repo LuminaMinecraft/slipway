@@ -158,9 +158,11 @@ app_pid=$(pgrep -x web | head -1)
 sudo cat "/proc/$app_pid/environ" | tr '\0' '\n' >"$work/environ"
 grep -q '^PORT=' "$work/environ" || fail "could not read the app's environment"
 if grep -Fq "$token" "$work/environ"; then fail "token leaked into app environment"; fi
-if sudo journalctl -u web --no-pager | grep -Fq "$token"; then fail "token leaked into journal"; fi
-if ps auxww | grep -F "$token" | grep -v grep >/dev/null; then fail "token leaked into process listing"; fi
-sudo journalctl -u web --no-pager | grep -q SYSTEMD_E2E_APP_STARTED || fail "journal lacks app output"
+sudo journalctl -u web --no-pager >"$work/journal"
+if grep -Fq "$token" "$work/journal"; then fail "token leaked into journal"; fi
+ps auxww >"$work/ps"
+if grep -Fq "$token" "$work/ps"; then fail "token leaked into process listing"; fi
+grep -q SYSTEMD_E2E_APP_STARTED "$work/journal" || fail "journal lacks app output"
 echo "ok   systemd: token absent from app environment, journal and ps; app output reached journal"
 # Ports below 1024 need the line that the unit file mentions.
 sudo sed -i 's/^# *AmbientCapabilities=/AmbientCapabilities=/' "$unit"; sudo sed -i "s#\":$port\"#\":80\"#" /etc/web.json
