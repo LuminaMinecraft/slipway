@@ -409,16 +409,36 @@ type console struct {
 	mu    sync.Mutex
 	to    io.Writer
 	early []byte // typed while no app was running, e.g. "stop" during a download
+	typed []byte // the last of what the current app was sent
+}
+
+// stopped reports whether a person ended the app: it was typed to and exited cleanly, or it
+// received its stop command, after which some programs exit with an odd code.
+func (c *console) stopped(i *instance) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	line := i.run.Stop.Stdin
+	return i.code == 0 && len(c.typed) > 0 || line != "" && bytes.Contains(append([]byte("\n"), c.typed...), []byte("\n"+line+"\n"))
+}
+
+func (c *console) remember(b []byte) {
+	c.typed = append(c.typed, b...)
+	c.typed = c.typed[max(0, len(c.typed)-4096):]
 }
 
 func (c *console) attach(i *instance) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.to = nil; i == nil {
+	if i == nil {
+		c.to = nil
 		return
+	}
+	if c.to != i.stdin {
+		c.typed = nil
 	}
 	c.to = i.stdin
 	if len(c.early) > 0 {
+		c.remember(c.early)
 		go c.to.Write(c.early) // may block if the app never reads
 		c.early = nil
 	}
@@ -433,6 +453,8 @@ func (c *console) forward(in io.Reader) {
 			to := c.to
 			if to == nil && len(c.early)+n <= len(buf) {
 				c.early = append(c.early, buf[:n]...)
+			} else if to != nil {
+				c.remember(bytes.ReplaceAll(buf[:n], []byte("\r"), nil))
 			}
 			c.mu.Unlock()
 			if to != nil {
