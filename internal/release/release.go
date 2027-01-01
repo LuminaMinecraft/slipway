@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"syscall"
@@ -86,7 +87,10 @@ type Run struct {
 	// the same world or database file. Such an app is restarted instead of swapped live.
 	Exclusive bool  `json:"exclusive,omitempty"`
 	Ready     Ready `json:"ready"`
-	Stop      Stop  `json:"stop"`
+	// Settings are files in the data directory that a new version may convert. slipway puts them
+	// back if it undoes the update.
+	Settings []string `json:"settings,omitempty"`
+	Stop     Stop     `json:"stop"`
 }
 
 var signals = map[string]syscall.Signal{
@@ -108,6 +112,11 @@ func (r Run) Validate() error {
 	}
 	if _, err := regexp.Compile(r.Ready.Fail); err != nil {
 		return fmt.Errorf("run.ready.fail: %w", err)
+	}
+	for _, p := range r.Settings {
+		if !filepath.IsLocal(p) || filepath.Clean(p) == "." {
+			return fmt.Errorf("run.settings: %q must be a file inside the data directory", p)
+		}
 	}
 	if _, ok := signals[r.Stop.Signal]; !ok {
 		return fmt.Errorf("run.stop.signal %q is not supported", r.Stop.Signal)

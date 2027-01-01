@@ -47,13 +47,18 @@ func (r Request) apply(c *Config, st *State) (string, error) {
 		if app.Previous == nil {
 			return "", fmt.Errorf("%s has no earlier version to go back to", r.App)
 		}
-		st.Trial = &Trial{Set: map[string]Installed{r.App: *app.Previous}, Force: true}
+		trial := &Trial{Set: map[string]Installed{r.App: *app.Previous}, Force: true}
+		if st.Trial != nil {
+			trial.Settings = st.Trial.Settings // slipway died in the middle of that one
+		}
+		st.Trial = trial
 		return fmt.Sprintf("rolling back %s from %s to %s", r.App, app.Active.Version, app.Previous.Version), nil
 	case "unblock":
 		if _, ok := app.Bad[r.Version]; !ok {
 			return "", fmt.Errorf("%s %s is not blocked", r.App, r.Version)
 		}
 		delete(app.Bad, r.Version)
+		delete(app.Chances, r.Version)
 		return fmt.Sprintf("%s %s may be tried again", r.App, r.Version), nil
 	}
 	return "", fmt.Errorf("unknown request %q", r.Action)
@@ -156,6 +161,9 @@ func Status(c *Config) (string, error) {
 			}
 		}
 		for v, why := range a.Bad {
+			if st.excusable(f.App, v) {
+				why += "; it gets another chance once the version before it works again"
+			}
 			out += fmt.Sprintf("  %-9s %s (%s)\n", "blocked", v, why)
 		}
 	}

@@ -45,6 +45,20 @@ func testApp() {
 			}
 		}
 	}
+	// Its settings: "broken" stops every version, and what a "convert" version made of them stops
+	// those that are not.
+	conf := filepath.Join(os.Getenv("DATA_DIR"), "app.conf")
+	text, _ := os.ReadFile(conf)
+	rest, converts := strings.CutPrefix(string(mode), "convert ")
+	if strings.Contains(string(text), "broken") || strings.HasPrefix(string(text), "new ") && !converts {
+		os.Exit(8)
+	}
+	if converts {
+		mode = []byte(rest)
+		if text != nil && !strings.HasPrefix(string(text), "new ") {
+			os.WriteFile(conf, append([]byte("new "), text...), 0o600)
+		}
+	}
 	switch string(mode) {
 	case "exit":
 		os.Exit(3)

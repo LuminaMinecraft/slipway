@@ -23,8 +23,9 @@ type Installed struct {
 type AppState struct {
 	Active   *Installed        `json:"active,omitempty"`
 	Previous *Installed        `json:"previous,omitempty"`
-	Bad      map[string]string `json:"bad,omitempty"` // version -> why it is blocked
-	Seq      map[string]int64  `json:"seq,omitempty"` // channel -> newest pointer seen
+	Bad      map[string]string `json:"bad,omitempty"`     // version -> why it is blocked
+	Seq      map[string]int64  `json:"seq,omitempty"`     // channel -> newest pointer seen
+	Chances  map[string]int    `json:"chances,omitempty"` // version -> how often Doubt let it try again
 }
 
 // Trial is an update that has been verified but not proven to work. Attempts is saved before
@@ -32,8 +33,9 @@ type AppState struct {
 type Trial struct {
 	Set      map[string]Installed `json:"set"`
 	Attempts int                  `json:"attempts"`
-	Force    bool                 `json:"force,omitempty"` // requested by a person: do not wait
-	Solo     bool                 `json:"solo,omitempty"`  // retried after a failed batch: do not wait either
+	Force    bool                 `json:"force,omitempty"`    // requested by a person: do not wait
+	Solo     bool                 `json:"solo,omitempty"`     // retried after a failed batch: do not wait either
+	Settings *Kept                `json:"settings,omitempty"` // while it runs: how the settings were before
 }
 
 // Probation watches a new version after its checks passed. Some releases start fine and fall
@@ -53,7 +55,9 @@ type State struct {
 	Apps      map[string]*AppState `json:"apps"`
 	Trial     *Trial               `json:"trial,omitempty"`
 	Probation *Probation           `json:"probation,omitempty"`
-	Solo      map[string]string    `json:"solo,omitempty"` // app -> version still to be tried alone after a batch failed
+	Doubt     *Doubt               `json:"doubt,omitempty"`
+	Settings  *Kept                `json:"settings,omitempty"` // from before the last update
+	Solo      map[string]string    `json:"solo,omitempty"`     // app -> version still to be tried alone after a batch failed
 }
 
 func (s *State) app(name string) *AppState {
@@ -67,6 +71,9 @@ func (s *State) app(name string) *AppState {
 	}
 	if a.Seq == nil {
 		a.Seq = map[string]int64{}
+	}
+	if a.Chances == nil {
+		a.Chances = map[string]int{}
 	}
 	return a
 }
