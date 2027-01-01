@@ -20,6 +20,9 @@ One static binary for Linux and macOS, no dependencies.
 6. **Not ready?** Nobody was ever sent to it. The version is blocked and you get a message.
 7. **Crashes later?** Three crashes in the first 10 minutes also block it, and the previous version
    comes back.
+8. **Does the previous version not start either?** Then the release is probably not to blame, but
+   something on the server, such as a mistake in the settings. Once the previous version works
+   again, the release gets another chance, at most twice.
 
 Publishing never moves a channel to an older version, so re-running an old CI job is harmless.
 
@@ -61,6 +64,10 @@ command yourself.
   world, a SQLite file or a bot login.**
 - `.env`, `.npmrc`, private keys and `.git` are left out of releases, with a note, unless you name
   them exactly in `files`.
+- `run.settings` lists settings files in the data directory that a new version may convert, such as
+  `["config.toml"]`. If the update is undone, they are put back as they were. Anything that is
+  replaced stays beside them as `config.toml.slipway-old`, and a file that somebody edited after
+  the update is left alone. This covers going back to the version right before, not further.
 - `run.stop` sets the signal, or a console line such as `"stdin": "stop"`.
 - `${RELEASE_DIR}`, `${DATA_DIR}` and any variable set on the server can be used in commands.
 

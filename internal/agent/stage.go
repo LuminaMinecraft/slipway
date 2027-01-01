@@ -202,8 +202,29 @@ func (c *Config) prune(st *State, inUse ...map[string]Installed) {
 			}
 		}
 	}
+	copies := map[string]bool{}
+	note := func(k *Kept) {
+		if k != nil {
+			for _, f := range k.Files {
+				copies[c.keptPath(f.Sum)] = true
+			}
+		}
+	}
+	note(st.Settings)
 	if st.Trial != nil {
 		inUse = append(inUse, st.Trial.Set)
+		note(st.Trial.Settings)
+	}
+	if st.Doubt != nil {
+		for _, i := range st.Doubt.Undo {
+			keep[c.home(i)] = true
+		}
+	}
+	old, _ := filepath.Glob(c.keptPath("*"))
+	for _, path := range old {
+		if !copies[path] {
+			os.Remove(path)
+		}
 	}
 	for _, set := range inUse {
 		for _, i := range set {

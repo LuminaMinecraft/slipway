@@ -92,7 +92,7 @@
             "name": "slipway version",
             "description": "The slipway release to install.",
             "env_variable": "SLIPWAY_VERSION",
-            "default_value": "v0.1.0-rc.3",
+            "default_value": "v0.1.0-rc.4",
             "user_viewable": true,
             "user_editable": true,
             "rules": "required|string",

@@ -156,6 +156,7 @@ func (a *agent) loop(ctx context.Context) (int, error) {
 			a.route(a.cur)
 			a.routed = true
 			a.log.Printf("running %s", describe(a.cur.set))
+			a.works()
 		case <-exited:
 			if code, final := a.ended(); final {
 				return code, nil
@@ -251,9 +252,13 @@ func (a *agent) absorb(res staged) {
 	_, hasService := set[a.serviceName()]
 	switch {
 	case len(set) == 0, !a.runnable() && !hasService:
+		a.undoSettings(old) // in case slipway died in the middle of it
 		a.st.Trial = nil
 	case old == nil || describe(old.Set) != describe(set):
 		a.st.Trial = &Trial{Set: set, Solo: solo}
+		if old != nil {
+			a.st.Trial.Settings = old.Settings
+		}
 		if a.cur != nil && !a.mayApply() {
 			a.log.Printf("%s is verified and waits for the next restart", describe(set))
 			a.notify("%s is ready and will be used after the next restart", describe(set))
@@ -316,6 +321,12 @@ func (a *agent) try(ctx context.Context) (code int, final bool) {
 	if !live {
 		a.halt()
 	}
+	// Only now that the old copy has ended, because it may save its settings when it stops.
+	if t.Settings == nil {
+		t.Settings = a.keepSettings(set)
+		a.save()
+	}
+	a.settingsFor(set)
 	covered := a.cover(live)
 	inst, err := a.start(set, live)
 	if err == nil {
@@ -326,12 +337,14 @@ func (a *agent) try(ctx context.Context) (code int, final bool) {
 		if inst != nil {
 			inst.stop()
 		}
+		a.undoSettings(t)
 		t.Attempts = 0
 		a.save()
 		return 0, false
 	}
 	if err != nil && inst != nil && !live && inst.exited() && a.console.stopped(inst) {
 		a.console.attach(nil)
+		a.undoSettings(t)
 		t.Attempts = 0 // it never got the chance to prove itself
 		a.save()
 		a.log.Printf("the app was stopped by hand while %s was starting", describe(t.Set))
@@ -357,6 +370,7 @@ func (a *agent) try(ctx context.Context) (code int, final bool) {
 func (a *agent) setAside(err error) {
 	a.log.Printf("%s cannot be used yet: %v", describe(a.st.Trial.Set), err)
 	a.notify("%s cannot be used yet: %v", describe(a.st.Trial.Set), err)
+	a.undoSettings(a.st.Trial)
 	a.st.Trial = nil
 	a.save()
 }
@@ -417,8 +431,10 @@ func (a *agent) passTrial(inst *instance, live bool) {
 			s.Previous = nil
 		}
 		s.Active = &in
+		delete(s.Chances, in.Version)
 	}
-	a.st.Trial = nil
+	a.cfg.settle(t.Settings)
+	a.st.Settings, a.st.Trial = t.Settings, nil
 	a.save()
 	old := a.cur
 	a.cur, a.crashes, a.routed = inst, 0, true
@@ -429,11 +445,13 @@ func (a *agent) passTrial(inst *instance, live bool) {
 	}
 	a.log.Printf("now running %s", describe(t.Set))
 	a.notify("now running %s", describe(t.Set))
+	a.works()
 	a.checkNow = true // there may be more, and it also tidies up
 }
 
 func (a *agent) failTrial(err error) {
 	t := a.st.Trial
+	a.undoSettings(t)
 	a.st.Trial = nil
 	what := describe(t.Set)
 	if len(t.Set) > 1 {
@@ -449,6 +467,7 @@ func (a *agent) failTrial(err error) {
 			if s.Previous != nil && s.Previous.Version == in.Version {
 				s.Previous = nil // a rollback to it failed, so it is no way back any more
 			}
+			a.suspect(in)
 		}
 		a.log.Printf("%s FAILED and is blocked: %v", what, err)
 		back := "nothing else to run yet"
@@ -470,12 +489,14 @@ func (a *agent) resume(ctx context.Context) {
 		a.log.Printf("the files of %s are damaged; going back to %s", s.Active.Version, s.Previous.Version)
 		a.notify("the files of %s are damaged; going back to %s", s.Active.Version, s.Previous.Version)
 		s.Active, s.Previous = s.Previous, nil
+		a.settingsFor(a.active())
 		a.save()
 	}
 	set := a.active()
 	inst, err := a.start(set, false)
 	if err != nil {
 		a.log.Printf("cannot start %s: %v", describe(set), err)
+		a.fallbackFailed()
 		a.crashed()
 		return
 	}
@@ -488,6 +509,7 @@ func (a *agent) resume(ctx context.Context) {
 // update that counts as a crash. Later it is only reported: the program runs, and restarting it
 // over and over would make things worse.
 func (a *agent) complained(line string) {
+	a.fallbackFailed()
 	if p := a.st.Probation; p != nil && time.Since(p.Since) < probationTime {
 		a.log.Printf("%s said: %s; restarting it", describe(a.cur.set), line)
 		a.halt()
@@ -499,12 +521,14 @@ func (a *agent) complained(line string) {
 	a.route(a.cur)
 	a.cur.settled.Store(true)
 	a.routed = true
+	a.works()
 }
 
 // late reports a proven version that does not become ready. Shortly after an update the update
 // is the likely cause, so it counts as a crash and can lead back to the previous version.
 func (a *agent) late() {
 	a.overdue = time.Time{}
+	a.fallbackFailed()
 	if p := a.st.Probation; p != nil && time.Since(p.Since) < probationTime {
 		a.log.Printf("%s does not become ready; restarting it", describe(a.cur.set))
 		a.halt()
@@ -520,6 +544,9 @@ func (a *agent) ended() (code int, final bool) {
 	code = a.cur.code
 	uptime := time.Since(a.cur.started)
 	byHand := a.console.stopped(a.cur)
+	if !a.routed && !byHand {
+		a.fallbackFailed()
+	}
 	a.route(nil)
 	a.console.attach(nil)
 	a.cur = nil
@@ -568,6 +595,8 @@ func (a *agent) giveUp() bool {
 		}
 		s.Active, s.Previous = s.Previous, nil
 	}
+	a.wentBack(bad)
+	a.settingsFor(a.active())
 	a.crashes, a.retryAt = 0, time.Time{}
 	a.log.Printf("%s keeps crashing and is blocked; going back to %s", describe(bad), describe(a.active()))
 	a.notify("%s keeps crashing and is blocked; going back to %s", describe(bad), describe(a.active()))
