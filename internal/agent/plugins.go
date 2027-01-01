@@ -20,6 +20,9 @@ type ownedFile struct {
 	App string `json:"app"`
 	ID  string `json:"id"`
 	Sum string `json:"sum,omitempty"` // of the file as released, to notice changes made here
+	// Pending is the sum of the file that was being put in place. If slipway dies in between,
+	// this tells its own half-finished work from a change made by somebody else.
+	Pending string `json:"pending,omitempty"`
 }
 
 func (o ownedFile) same(b ownedFile) bool { return o.App == b.App && o.ID == b.ID }
@@ -30,7 +33,7 @@ func (c *Config) loadOwned() (map[string]ownedFile, error) {
 	for _, path := range []string{c.ownedPath(), c.ownedPath() + ".backup"} {
 		b, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
-			break
+			continue
 		}
 		if err != nil {
 			return nil, err
@@ -115,6 +118,17 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 	}
 	defer root.Close()
 
+	for path, o := range owned {
+		now, _, err := sumFile(root.FS(), path)
+		if o.Pending != "" && err == nil && now == o.Pending {
+			o.Sum = o.Pending
+		}
+		if o.Pending = ""; o.Sum == "" && o.ID != "" {
+			o.Sum = c.releasedSum(o, path) // lists written by older versions have no sums
+		}
+		owned[path] = o
+	}
+
 	next, src := map[string]ownedFile{}, map[string]string{}
 	for _, p := range c.Plugins {
 		in, ok := set[p.App]
@@ -145,7 +159,11 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 			if _, ours := owned[path]; !ours && foreign(root.FS(), path, from) {
 				return &conflictError{filepath.Join(c.Data, path)}
 			}
-			next[path], src[path] = ownedFile{App: p.App, ID: in.ID}, from
+			sum, _, err := sumFile(os.DirFS(filepath.Dir(from)), filepath.Base(from))
+			if err != nil {
+				return err
+			}
+			next[path], src[path] = ownedFile{App: p.App, ID: in.ID, Sum: sum}, from
 		}
 	}
 	// Claim everything first, so a crash halfway never leaves a file nobody owns.
@@ -157,9 +175,11 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 		}
 	}
 	for path, o := range next {
-		if _, ok := all[path]; !ok {
-			all[path] = ownedFile{App: o.App}
+		claim := all[path]
+		if claim.App = o.App; !claim.same(o) {
+			claim.Pending = o.Sum
 		}
+		all[path] = claim
 	}
 	if err := c.saveOwned(all); err != nil {
 		return err
@@ -191,19 +211,14 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 			next[path] = all[path]
 			continue
 		}
-		released, _, err := sumFile(os.DirFS(filepath.Dir(src[path])), filepath.Base(src[path]))
-		if err != nil {
-			return err
-		}
-		o.Sum = released
-		next[path] = o
+		released := o.Sum
 		// Three versions meet here: the one released before, the one on this server, and the new
 		// one. Changes made on the server are never thrown away.
 		before, to := all[path].Sum, path
 		switch {
 		case now == released:
 			continue
-		case now == "" || before == "" || now == before: // missing, or not changed here
+		case now == "" || now == before: // missing, or not changed here
 		case released == before: // changed here, but not by the new release
 			continue
 		case text: // such as a config file: the server's version stays in use
@@ -239,6 +254,17 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 		return err
 	}
 	return c.saveOwned(next)
+}
+
+// releasedSum looks up what a file was like in the release that put it there.
+func (c *Config) releasedSum(o ownedFile, path string) string {
+	for _, p := range c.Plugins {
+		if rel, err := filepath.Rel(p.To, path); p.App == o.App && err == nil && filepath.IsLocal(rel) {
+			sum, _, _ := sumFile(os.DirFS(c.files(Installed{App: o.App, ID: o.ID})), rel)
+			return sum
+		}
+	}
+	return ""
 }
 
 // sumFile hashes a file and tells whether it looks like text.

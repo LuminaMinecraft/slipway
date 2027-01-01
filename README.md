@@ -55,7 +55,8 @@ command yourself.
   with no port should use `log`.
 - `ready.fail` is a pattern for output that means failure although the program carries on. **Use it
   for plugins:** Paper and Velocity skip a broken plugin and still say "Done". If another plugin on
-  the server prints such errors at every start, make the pattern name yours.
+  the server prints such errors at every start, make the pattern name yours. Surest of all: let
+  your plugin print a line once it works, and use that as `ready.log`.
 - `run.exclusive: true` means two copies must never run at once. **Set it for anything that owns a
   world, a SQLite file or a bot login.**
 - `.env`, `.npmrc`, private keys and `.git` are left out of releases, with a note, unless you name

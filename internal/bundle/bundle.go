@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -57,7 +58,10 @@ var secretNames = map[string]bool{
 	"id_rsa": true, "id_ecdsa": true, "id_ed25519": true,
 }
 
-func secret(path string) bool {
+var pemKey = regexp.MustCompile(`-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----`)
+
+// secret judges a file by its name, and by whether it starts like a private key.
+func secret(root, path string) bool {
 	path = filepath.ToSlash(path)
 	if strings.Contains("/"+path, "/node_modules/") {
 		return false // published by others, so it holds none of your secrets
@@ -66,7 +70,17 @@ func secret(path string) bool {
 	if kind, ok := strings.CutPrefix(name, ".env."); ok {
 		return kind != "example" && kind != "sample" && kind != "template"
 	}
-	return secretNames[name]
+	if secretNames[name] {
+		return true
+	}
+	f, err := os.Open(filepath.Join(root, path))
+	if err != nil {
+		return false // reported when it is packed
+	}
+	defer f.Close()
+	head := make([]byte, 4096)
+	n, _ := io.ReadFull(f, head)
+	return pemKey.Match(head[:n])
 }
 
 func collect(root string, files []File, note func(string)) ([]entry, error) {
@@ -94,7 +108,7 @@ func collect(root string, files []File, note func(string)) ([]entry, error) {
 			return nil, fmt.Errorf("files: nothing matches %q (did the build run?)", f.From)
 		}
 		for _, src := range matches {
-			if rel, _ := filepath.Rel(root, src); rel != filepath.Clean(f.From) && (secret(rel) || rel == ".git") {
+			if rel, _ := filepath.Rel(root, src); rel != filepath.Clean(f.From) && (secret(root, rel) || rel == ".git") {
 				note(rel)
 				continue
 			}
@@ -132,7 +146,7 @@ func collect(root string, files []File, note func(string)) ([]entry, error) {
 				if d.IsDir() {
 					return nil
 				}
-				if inProject, _ := filepath.Rel(root, p); secret(inProject) {
+				if inProject, _ := filepath.Rel(root, p); secret(root, inProject) {
 					note(inProject)
 					return nil
 				}

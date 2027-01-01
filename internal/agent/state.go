@@ -75,16 +75,18 @@ func statePath(dir string) string { return filepath.Join(dir, "state.json") }
 
 func backupPath(dir string) string { return filepath.Join(dir, "state.backup.json") }
 
-// LoadState reads state.json, or its backup if that is damaged. No file at all is a new server.
+// LoadState reads state.json, or its backup if that is damaged or gone. Neither is a new server.
 func LoadState(dir string) (*State, error) {
 	s, err := readState(statePath(dir))
-	if errors.Is(err, os.ErrNotExist) {
-		return &State{Apps: map[string]*AppState{}}, nil
+	if err == nil || errors.Is(err, os.ErrPermission) {
+		return s, err
 	}
-	if err != nil && !errors.Is(err, os.ErrPermission) {
-		if backup, berr := readState(backupPath(dir)); berr == nil {
-			return backup, nil
-		}
+	backup, berr := readState(backupPath(dir))
+	if berr == nil {
+		return backup, nil
+	}
+	if errors.Is(err, os.ErrNotExist) && errors.Is(berr, os.ErrNotExist) {
+		return &State{Apps: map[string]*AppState{}}, nil
 	}
 	return s, err
 }

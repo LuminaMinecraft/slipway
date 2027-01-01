@@ -48,7 +48,7 @@ ship 1.2.0 'if (true) throw new IllegalStateException("boom");'; status 'waiting
 start; status 'blocked +1\.2\.0 .*Error occurred while enabling'; sees 'SHOP 1.1.0 enabled'; status 'active +1\.1\.0'
 ok "a plugin that crashes in onEnable is undone, although Paper itself keeps running"
 ship 1.3.0 corrupt; status 'waiting +1\.3\.0'; kill -9 "$pid"; wait "$pid" 2>/dev/null || true
-start; status 'blocked +1\.3\.0 .*Could not load'; sees 'SHOP 1.1.0 enabled'; status 'active +1\.1\.0'; typed 'scoreboard objectives list'; sees 'proof' 20
+start; status 'blocked +1\.3\.0 .*plugin jar'; sees 'SHOP 1.1.0 enabled'; status 'active +1\.1\.0'; typed 'scoreboard objectives list'; sees 'proof' 20
 grep -q 'changed by the admin' server.properties || fail "server.properties was lost"
 ok "a corrupt plugin after SIGKILL is undone too; world and settings survived"
 stop

@@ -81,7 +81,7 @@ e = json.load(open(sys.argv[1])); s = e["scripts"]["installation"]["script"]
 old = 'from="https://github.com/LuminaMinecraft/slipway/releases/download/${SLIPWAY_VERSION}"'
 assert s.count(old) == 1; e["scripts"]["installation"]["script"] = s.replace(old, 'from="%s"' % sys.argv[3]); json.dump(e, open(sys.argv[2], "w"))
 P
-docker cp "$work/egg.json" e2e-panel:/tmp/egg.json >/dev/null; docker exec e2e-panel chmod 644 /tmp/egg.json
+chmod 644 "$work/egg.json"; docker cp "$work/egg.json" e2e-panel:/tmp/egg.json >/dev/null
 if [ $kind = pelican ]; then
 artisan tinker --execute '
 $u = \App\Models\User::first();

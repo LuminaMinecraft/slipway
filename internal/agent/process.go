@@ -330,6 +330,9 @@ func (i *instance) await(ctx context.Context) error {
 		case <-i.done:
 			return fmt.Errorf("became ready, then exited with code %d", i.code)
 		case <-survived:
+			if line := i.alarm.Load(); line != nil {
+				return fmt.Errorf("it said: %s", *line)
+			}
 			return nil
 		case <-tick.C:
 		}

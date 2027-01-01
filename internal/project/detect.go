@@ -249,7 +249,8 @@ var registries = map[string][]string{
 	},
 	"rust": {
 		// Cargo publishes the version in Cargo.toml, whatever the tag says.
-		`cargo metadata --no-deps --format-version 1 | grep -q "\"version\":\"$VERSION\"" || { echo "set version = \"$VERSION\" in Cargo.toml and Cargo.lock first"; exit 1; }`,
+		"[ -e Cargo.lock ] || cargo generate-lockfile", // many libraries do not commit it
+		`case "$(cargo pkgid)" in *[#@]"$VERSION") ;; *) echo "set version = \"$VERSION\" in Cargo.toml and Cargo.lock first"; exit 1 ;; esac`,
 		"cargo publish --locked",
 	},
 	"python": {
