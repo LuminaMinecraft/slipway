@@ -74,7 +74,7 @@ $egg = app(\Pterodactyl\Services\Eggs\Sharing\EggImporterService::class)->handle
 foreach ($egg->variables as $v) { if (in_array($v->env_variable, explode(",", \Pterodactyl\Models\EggVariable::RESERVED_ENV_NAMES))) { echo "RESERVED ".$v->env_variable."\n"; } }
 $p = []; foreach (\Pterodactyl\Services\Acl\Api\AdminAcl::getResourceList() as $r) { $p["r_".$r] = 3; }
 $k = app(\Pterodactyl\Services\Api\KeyCreationService::class)->setKeyType(2)->handle(["memo" => "e2e", "user_id" => $u->id, "allowed_ips" => []], $p);
-echo "EGG ".$egg->id."\nAPP ".$k->identifier.decrypt($k->token)."\nCLIENT ".$u->createToken("e2e", [])->plainTextToken."\n";' > "$work/last" 2>&1
+echo "EGG ".$egg->id."\nAPP ".$k->identifier.decrypt($k->token)."\n"; $t = $u->createToken("e2e", []); echo "CLIENT ".$t->accessToken->identifier.$t->plainTextToken."\n";' > "$work/last" 2>&1
 egg=$(sed -n 's/^EGG //p' "$work/last"); app_key=$(sed -n 's/^APP //p' "$work/last"); client_key=$(sed -n 's/^CLIENT //p' "$work/last")
 [ -n "$egg" ] && [ -n "$app_key" ] && [ -n "$client_key" ] || fail "could not import the egg or create keys"
 ! grep -q RESERVED "$work/last" || fail "the egg uses a reserved variable name"
