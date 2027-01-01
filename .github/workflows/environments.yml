@@ -68,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lang: [npm, pypi, cargo, maven, go]
+        lang: [npm, pypi, cargo, gradle, maven, go]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6

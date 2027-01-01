@@ -211,6 +211,9 @@ func build(ctx context.Context, cmd string, fs *flag.FlagSet, args []string) err
 		}
 	}
 	channels := strings.Split(*channel, ",")
+	if len(p.Registry) > 0 && len(channels) > 1 {
+		return errors.New("a registry takes one channel at a time; publish to one, then to the other")
+	}
 	if len(p.Files) > 0 {
 		if *storeSpec == "" {
 			*storeSpec = p.Store

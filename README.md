@@ -32,7 +32,7 @@ it everywhere.
 |---|---|---|
 | `service` | APIs, bots, workers, game servers | live if the server config has `listen` and the app is not `exclusive`; otherwise on the next restart, or right away with `"apply": "auto"` |
 | `plugin` | files another program loads, such as Minecraft plugins | on the host's next restart, or right away with `"apply": "auto"` |
-| `library` | npm, crates.io, PyPI, Maven, Go modules | published to that registry; no server part. For Rust, set the version in `Cargo.toml` first; for Gradle, do not fix one in `build.gradle` |
+| `library` | npm, crates.io, PyPI, Maven, Go modules | published to that registry; no server part. For Rust, set the version in `Cargo.toml` first; for Gradle, do not fix one in `build.gradle`. A registry takes one channel per publish |
 
 `init` recognises Go, Rust, Node, Bun, Python, Java, Kotlin, CMake and Make, and writes plain
 commands into `slipway.json` for you to adjust. Anything else works the same way: write the build

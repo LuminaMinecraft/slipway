@@ -254,11 +254,15 @@ var registries = map[string][]string{
 		"cargo publish --locked",
 	},
 	"python": {
-		`sed -i.bak '/^\[project\]/,/^\[/s/^version *=.*/version = "'"$VERSION"'"/' pyproject.toml && rm pyproject.toml.bak`,
-		"rm -rf dist && python3 -m build", "python3 -m twine upload --non-interactive dist/*",
+		`sed '/^[[:space:]]*\[project\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*=.*/version = "'"$VERSION"'"/' pyproject.toml > pyproject.new && mv pyproject.new pyproject.toml`,
+		`python3 -m build --outdir "dist/$VERSION"`,
+		// The version may also come from elsewhere, so look at what was really built.
+		`python3 -c "import glob, os, sys; from packaging.version import Version as V; v = os.environ['VERSION']; built = {V(n.split('-')[1] if n.endswith('.whl') else n[:-7].rsplit('-', 1)[1]) for n in map(os.path.basename, glob.glob('dist/' + v + '/*'))}; built == {V(v)} or sys.exit('the package has version ' + ', '.join(map(str, built)) + '; set it to ' + v)"`,
+		`python3 -m twine upload --non-interactive "dist/$VERSION"/*`,
 	},
-	"java": {`./gradlew publish -Pversion="$VERSION"`},
-	"go":   {`git ls-remote --exit-code origin "refs/tags/v$VERSION"  # a pushed tag is the release`},
+	"maven": {`mvn -B versions:set -DnewVersion="$VERSION" -DgenerateBackupPoms=false`, "mvn -B deploy"},
+	"java":  {`./gradlew publish -Pversion="$VERSION"`},
+	"go":    {`git ls-remote --exit-code origin "refs/tags/v$VERSION"  # a pushed tag is the release`},
 }
 
 // Kinds of project that Init can write.
@@ -279,6 +283,9 @@ func Init(dir, app, kind string) (string, error) {
 		cmds := registries[map[string]string{"bun": "node", "kotlin": "java"}[stack]]
 		if cmds == nil {
 			cmds = registries[stack]
+		}
+		if _, err := os.Stat(filepath.Join(dir, "pom.xml")); err == nil && stack == "java" {
+			cmds = registries["maven"]
 		}
 		if cmds != nil { // C and C++ have no common registry, so they ship as an archive instead
 			p = Project{App: p.App, Registry: cmds}

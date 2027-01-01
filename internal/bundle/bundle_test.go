@@ -83,12 +83,12 @@ func TestSecretsAreLeftOut(t *testing.T) {
 	if err := Unpack(&buf, dst, n); err != nil {
 		t.Fatal(err)
 	}
-	for f, want := range map[string]bool{"src/app.js": true, "src/.env.example": true, "node_modules/x/.env": true, "keep/.env": true, "src/.env": false, "src/.env.production": false, "src/.git/config": false, ".npmrc": false} {
+	for f, want := range map[string]bool{"src/app.js": true, "src/.env.example": true, "node_modules/x/.env": false, "keep/.env": true, "src/.env": false, "src/.env.production": false, "src/.git/config": false, ".npmrc": false} {
 		if _, err := os.Stat(filepath.Join(dst, f)); (err == nil) != want {
 			t.Errorf("%s packed: %v, want %v", f, err == nil, want)
 		}
 	}
-	if len(left) != 3 {
+	if len(left) != 4 {
 		t.Errorf("reported %q", left)
 	}
 }

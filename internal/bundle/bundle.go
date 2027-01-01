@@ -63,9 +63,6 @@ var pemKey = regexp.MustCompile(`-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----`)
 // secret judges a file by its name, and by whether it starts like a private key.
 func secret(root, path string) bool {
 	path = filepath.ToSlash(path)
-	if strings.Contains("/"+path, "/node_modules/") {
-		return false // published by others, so it holds none of your secrets
-	}
 	name := path[strings.LastIndex(path, "/")+1:]
 	if kind, ok := strings.CutPrefix(name, ".env."); ok {
 		return kind != "example" && kind != "sample" && kind != "template"

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Publish generated library projects to throwaway registries on localhost.
-# Usage: e2e/registry.sh npm|pypi|cargo|maven|go
+# Usage: e2e/registry.sh npm|pypi|cargo|gradle|maven|go
 set -euo pipefail
 lang=${1:-}
-case $lang in npm|pypi|cargo|maven|go) ;; *) echo 'usage: registry.sh npm|pypi|cargo|maven|go' >&2; exit 2 ;; esac
+case $lang in npm|pypi|cargo|gradle|maven|go) ;; *) echo 'usage: registry.sh npm|pypi|cargo|gradle|maven|go' >&2; exit 2 ;; esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 workspace=${TOOLS:-${TMPDIR:-/tmp}/slipway-registry-tools}
 slipway=${SLIPWAY:-$root/slipway}
@@ -123,6 +123,18 @@ EOF
     cargo generate-lockfile >"$work/log" 2>&1 || fail 'could not create Cargo.lock'
     ;;
   maven)
+    addr=file://$work/maven
+    localhost_only "$addr"
+    mkdir -p src/main/java/sample
+    echo 'package sample; public class Library { public static String value() { return "library value"; } }' >src/main/java/sample/Library.java
+    cat >pom.xml <<EOF
+<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
+<groupId>sample</groupId><artifactId>slipway-sample</artifactId><version>0.0.1</version>
+<properties><maven.compiler.release>17</maven.compiler.release></properties>
+<distributionManagement><repository><id>local</id><url>$addr</url></repository></distributionManagement></project>
+EOF
+    ;;
+  gradle)
     addr=file://$work/maven
     localhost_only "$addr"
     mkdir -p src/main/java/sample
@@ -254,7 +266,7 @@ EOF
     done
     cd "$work/app"; sed -i 's/^version = .*/version = "1.0.0"/' Cargo.toml; cargo generate-lockfile >/dev/null 2>&1
     ;;
-  maven)
+  gradle|maven)
     for version in 1.0.0 1.1.0-rc.1; do
       jar="$work/maven/sample/slipway-sample/$version/slipway-sample-$version.jar"
       [ -s "$jar" ] || fail "Maven $version was not published"
@@ -265,7 +277,7 @@ EOF
 esac
 case $lang in
   # A pushed tag is the release, so doing it again changes nothing. A Maven folder has no rules.
-  go|maven) echo "ok   $lang: published and used a stable version and a pre-release"; exit 0 ;;
+  go|gradle|maven) echo "ok   $lang: published and used a stable version and a pre-release"; exit 0 ;;
 esac
 if "$slipway" publish -version 1.0.0 >"$work/duplicate.log" 2>&1; then cat "$work/duplicate.log" >&2; fail 'duplicate 1.0.0 publish unexpectedly succeeded'; fi
 grep -Eqi 'already|exists|409|cannot' "$work/duplicate.log" || fail 'duplicate publish error was not clear'
