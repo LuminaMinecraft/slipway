@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // ownedFile records which release put a file into the data directory. slipway only ever
@@ -189,9 +190,13 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 			continue
 		}
 		var err error
-		if now, _, herr := sumFile(root.FS(), path); herr == nil && now != all[path].Sum {
-			// Changed here, or not known to be ours for certain.
-			aside := spare(root, path+".slipway-old")
+		now, _, herr := sumFile(root.FS(), path)
+		if errors.Is(herr, os.ErrNotExist) {
+			continue
+		}
+		if herr != nil || now != all[path].Sum {
+			// Changed here, unreadable, or not known to be ours for certain.
+			aside := spare(root, path, ".slipway-old")
 			note("%s was changed on this server and is no longer part of a release; it is now %s", path, aside)
 			err = root.Rename(path, aside)
 		} else {
@@ -207,7 +212,7 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 		}
 		now, text, err := sumFile(root.FS(), path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			now, text = "unreadable", false // put it aside like any other changed file
 		}
 		if err == nil && all[path].same(o) {
 			next[path] = all[path]
@@ -224,13 +229,13 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 		case released == before: // changed here, but not by the new release
 			continue
 		case text: // such as a config file: the server's version stays in use
-			to = path + ".slipway-new"
-			if offered, _, err := sumFile(root.FS(), to); err == nil && offered != released {
-				to = spare(root, to)
+			to = spare(root, path, ".slipway-new")
+			if offered, _, err := sumFile(root.FS(), path+".slipway-new"); err == nil && offered == released {
+				continue // already offered
 			}
 			note("%s was changed on this server and stays as it is; the new version is %s", path, to)
 		default: // such as a jar: an old one would break the update
-			aside := spare(root, path+".slipway-old")
+			aside := spare(root, path, ".slipway-old")
 			note("%s was changed on this server and is replaced; the old one is %s", path, aside)
 			if err := root.Rename(path, aside); err != nil {
 				return err
@@ -262,15 +267,22 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 	return c.saveOwned(next)
 }
 
-// spare returns name, or name.2 and so on if that exists: nothing put aside is ever overwritten.
-func spare(root *os.Root, name string) string {
+// spare returns path with suffix, or with a number behind it if that exists: nothing that was put
+// aside is ever overwritten.
+func spare(root *os.Root, path, suffix string) string {
+	dir, base := filepath.Split(path)
+	if len(base) > 200 { // file systems allow 255 bytes
+		base = strings.ToValidUTF8(base[:200], "")
+	}
+	name := dir + base + suffix
 	try := name
-	for n := 2; ; n++ {
-		if _, err := root.Lstat(try); errors.Is(err, os.ErrNotExist) {
+	for n := 2; n < 10000; n++ {
+		if _, err := root.Lstat(try); err != nil { // free, or beyond help: then renaming reports it
 			return try
 		}
 		try = fmt.Sprintf("%s.%d", name, n)
 	}
+	return try
 }
 
 // releasedSum looks up what a file was like in the release that put it there.

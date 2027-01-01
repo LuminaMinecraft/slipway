@@ -3,6 +3,7 @@ package project
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -175,5 +176,28 @@ func TestInitLibraryWithoutProgram(t *testing.T) {
 	p, lerr := Load(dir)
 	if err != nil || lerr != nil || stack != "go" || len(p.Files) != 0 || len(p.Registry) != 1 {
 		t.Errorf("%q %+v %v %v", stack, p, err, lerr)
+	}
+}
+
+func TestPythonVersionStamp(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("needs python3")
+	}
+	for in, want := range map[string]string{
+		"[build-system]\nversion = \"9\"\n[project]\nname = \"a\"\n  version = \"1\"\n[tool.x]\nversion = \"8\"\n": "[build-system]\nversion = \"9\"\n[project]\nname = \"a\"\n  version = \"2.0.0\"\n[tool.x]\nversion = \"8\"\n",
+		"[project]\ndynamic = [\"version\"]\n[tool.x]\nversion = \"8\"\n":                                          "[project]\ndynamic = [\"version\"]\n[tool.x]\nversion = \"8\"\n",
+	} {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(in), 0o644)
+		p := &Project{App: "x", Registry: registries["python"][:1]}
+		if err := p.PublishRegistry(context.Background(), dir, "2.0.0", "stable"); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, "pyproject.toml")); string(got) != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+		if files, _ := os.ReadDir(dir); len(files) != 1 {
+			t.Errorf("left files behind: %v", files)
+		}
 	}
 }

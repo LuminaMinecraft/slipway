@@ -254,7 +254,7 @@ var registries = map[string][]string{
 		"cargo publish --locked",
 	},
 	"python": {
-		`sed '/^[[:space:]]*\[project\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*=.*/version = "'"$VERSION"'"/' pyproject.toml > pyproject.new && mv pyproject.new pyproject.toml`,
+		`python3 -c "import os, re; s = open('pyproject.toml').read(); open('pyproject.toml', 'w').write(re.sub(r'(?ms)^(\s*\[project\](?:(?!^\s*\[).)*?^\s*version\s*=\s*)[^\n]*', lambda m: m[1] + chr(34) + os.environ['VERSION'] + chr(34), s, count=1))"`,
 		`python3 -m build --outdir "dist/$VERSION"`,
 		// The version may also come from elsewhere, so look at what was really built.
 		`python3 -c "import glob, os, sys; from packaging.version import Version as V; v = os.environ['VERSION']; built = {V(n.split('-')[1] if n.endswith('.whl') else n[:-7].rsplit('-', 1)[1]) for n in map(os.path.basename, glob.glob('dist/' + v + '/*'))}; built == {V(v)} or sys.exit('the package has version ' + ', '.join(map(str, built)) + '; set it to ' + v)"`,
