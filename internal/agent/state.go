@@ -73,25 +73,47 @@ func (s *State) app(name string) *AppState {
 
 func statePath(dir string) string { return filepath.Join(dir, "state.json") }
 
+func backupPath(dir string) string { return filepath.Join(dir, "state.backup.json") }
+
+// LoadState reads state.json, or its backup if that is damaged or gone. Neither is a new server.
 func LoadState(dir string) (*State, error) {
-	s := &State{Apps: map[string]*AppState{}}
-	b, err := os.ReadFile(statePath(dir))
-	if errors.Is(err, os.ErrNotExist) {
-		return s, nil
+	s, err := readState(statePath(dir))
+	if err == nil || errors.Is(err, os.ErrPermission) {
+		return s, err
 	}
+	backup, berr := readState(backupPath(dir))
+	if berr == nil {
+		return backup, nil
+	}
+	if errors.Is(err, os.ErrNotExist) && errors.Is(berr, os.ErrNotExist) {
+		return &State{Apps: map[string]*AppState{}}, nil
+	}
+	return s, err
+}
+
+func readState(path string) (*State, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	s := &State{}
 	if err := json.Unmarshal(b, s); err != nil {
-		return nil, fmt.Errorf("state.json: %w", err)
+		return nil, fmt.Errorf("%s is damaged: %w", path, err)
 	}
 	if s.Apps == nil {
-		s.Apps = map[string]*AppState{}
+		return nil, fmt.Errorf("%s is damaged: it lists no apps", path)
+	}
+	for name, a := range s.Apps {
+		if a == nil {
+			return nil, fmt.Errorf("%s is damaged: nothing is known about %s", path, name)
+		}
 	}
 	return s, nil
 }
 
-func (s *State) save(dir string) error { return writeJSON(statePath(dir), s) }
+func (s *State) save(dir string) error {
+	return errors.Join(writeJSON(statePath(dir), s), writeJSON(backupPath(dir), s))
+}
 
 // writeJSON replaces a file so that a crash or power cut leaves the old or the new version.
 func writeJSON(path string, v any) error {
@@ -142,7 +164,14 @@ func lock(dir string) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return tryLock(dir, os.O_CREATE)
+	// Wait a moment before giving up. A process that is just being started briefly holds copies
+	// of all locks, so one can outlive its owner by an instant.
+	for end := time.Now().Add(time.Second); ; time.Sleep(20 * time.Millisecond) {
+		f, err := tryLock(dir, os.O_CREATE)
+		if !errors.Is(err, ErrLocked) || time.Now().After(end) {
+			return f, err
+		}
+	}
 }
 
 // inUse reports whether a slipway is running, without creating anything.
@@ -172,6 +201,13 @@ func (c *Config) home(i Installed) string {
 }
 
 func (c *Config) files(i Installed) string { return filepath.Join(c.home(i), "files") }
+
+// intact reports whether an installed release can still be used.
+func (c *Config) intact(i Installed) bool {
+	m, err := c.manifest(i)
+	info, statErr := os.Stat(c.files(i))
+	return err == nil && statErr == nil && info.IsDir() && m.App == i.App && m.Version == i.Version
+}
 
 func (c *Config) manifest(i Installed) (m release.Manifest, err error) {
 	b, err := os.ReadFile(filepath.Join(c.home(i), "release.json"))

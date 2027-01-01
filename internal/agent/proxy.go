@@ -7,7 +7,9 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -103,7 +105,7 @@ func (p *proxy) dial() (*backend, net.Conn) {
 		if b == nil {
 			return nil, nil
 		}
-		server, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", b.addr)
+		server, err := dialApp(ctx, "tcp", b.addr)
 		if err == nil {
 			return b, server
 		}
@@ -172,15 +174,42 @@ func (b *backend) drain(ctx context.Context) {
 	}
 }
 
+// dialApp reaches the app on this machine. Asked to listen on "localhost", some programs open
+// only the IPv6 address, so that is tried when nobody answers on the usual one.
+func dialApp(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	c, err := d.DialContext(ctx, network, addr)
+	if port, ok := strings.CutPrefix(addr, "127.0.0.1:"); ok && errors.Is(err, syscall.ECONNREFUSED) {
+		if c6, err6 := d.DialContext(ctx, network, "[::1]:"+port); err6 == nil {
+			return c6, nil
+		}
+	}
+	return c, err
+}
+
+var handedOut = struct {
+	sync.Mutex
+	ports map[int]bool
+}{ports: map[int]bool{}}
+
 // freePort finds an unused loopback port below the range that systems hand out to outgoing
 // connections. A port from that range could be taken again before a slow app gets to open it,
 // and a good release would be blamed.
 func freePort() (int, error) {
+	handedOut.Lock()
+	defer handedOut.Unlock()
+	if len(handedOut.ports) > 5000 {
+		handedOut.ports = map[int]bool{}
+	}
 	var err error
-	for range 100 {
+	for range 1000 {
 		port := 20000 + rand.IntN(10000)
+		if handedOut.ports[port] {
+			continue // somebody may still be about to open it
+		}
 		var ln net.Listener
 		if ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			handedOut.ports[port] = true
 			return port, ln.Close()
 		}
 	}

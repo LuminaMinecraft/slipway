@@ -92,7 +92,7 @@ func Send(c *Config, r Request) (string, error) {
 	if _, err := os.Stat(statePath(c.Dir)); err != nil {
 		return "", fmt.Errorf("slipway has not run in %s yet", c.Dir)
 	}
-	if lk, err := lock(c.Dir); err == nil {
+	if lk, err := tryLock(c.Dir, os.O_CREATE); err == nil {
 		defer lk.Close()
 		st, err := LoadState(c.Dir)
 		if err != nil {

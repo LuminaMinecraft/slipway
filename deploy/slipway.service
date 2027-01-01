@@ -14,6 +14,8 @@ Restart=on-failure
 RestartSec=5
 TimeoutStopSec=90
 NoNewPrivileges=yes
+# To listen on ports below 1024, such as 80 and 443:
+#AmbientCapabilities=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

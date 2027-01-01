@@ -59,10 +59,13 @@ func (d Duration) Or(def time.Duration) time.Duration {
 // Ready says how to tell that a started release works. Every check that is set must pass within
 // Timeout, and the process must then stay alive for Hold.
 type Ready struct {
-	HTTP    string   `json:"http,omitempty"` // URL that must answer 2xx or 3xx
-	TCP     string   `json:"tcp,omitempty"`  // host:port that must accept a connection
-	Log     string   `json:"log,omitempty"`  // regular expression matched against output lines
-	Exec    []string `json:"exec,omitempty"` // command that must exit 0
+	HTTP string   `json:"http,omitempty"` // URL that must answer 2xx or 3xx
+	TCP  string   `json:"tcp,omitempty"`  // host:port that must accept a connection
+	Log  string   `json:"log,omitempty"`  // regular expression matched against output lines
+	Exec []string `json:"exec,omitempty"` // command that must exit 0
+	// Fail is a regular expression for output that means failure, even if the program carries on.
+	// Game servers do that: they skip a broken plugin and report that they are done.
+	Fail    string   `json:"fail,omitempty"`
 	Timeout Duration `json:"timeout,omitempty"`
 	Hold    Duration `json:"hold,omitempty"`
 }
@@ -102,6 +105,9 @@ func (r Run) Validate() error {
 	}
 	if _, err := regexp.Compile(r.Ready.Log); err != nil {
 		return fmt.Errorf("run.ready.log: %w", err)
+	}
+	if _, err := regexp.Compile(r.Ready.Fail); err != nil {
+		return fmt.Errorf("run.ready.fail: %w", err)
 	}
 	if _, ok := signals[r.Stop.Signal]; !ok {
 		return fmt.Errorf("run.stop.signal %q is not supported", r.Stop.Signal)

@@ -25,10 +25,17 @@ type staged struct {
 
 // stage checks every followed app and downloads what is new. It changes nothing that is running,
 // and one unreachable or broken app does not hold back the others.
-func (c *Config) stage(ctx context.Context, st *State) staged {
+func (c *Config) stage(ctx context.Context, st *State, repair bool) staged {
 	out := staged{map[string]Installed{}, map[string]map[string]int64{}, map[string]error{}}
 	for _, f := range c.follows() {
+		var broken error
+		if a := st.app(f.App).Active; repair && a != nil && !c.intact(*a) {
+			broken = c.reinstall(ctx, f, *a)
+		}
 		in, seq, err := c.stageOne(ctx, st, f)
+		if err == nil && broken != nil {
+			err = fmt.Errorf("the files of %s are damaged and could not be replaced: %w", st.app(f.App).Active.Version, broken)
+		}
 		if seq > 0 {
 			out.seq[f.App] = map[string]int64{f.Channel: seq}
 		}
@@ -39,6 +46,31 @@ func (c *Config) stage(ctx context.Context, st *State) staged {
 		}
 	}
 	return out
+}
+
+// reinstall brings back the files of a release that is in use but damaged or deleted.
+func (c *Config) reinstall(ctx context.Context, f *Follow, in Installed) error {
+	m, _, err := c.fetchManifest(ctx, f, in.Version)
+	if err != nil {
+		return err
+	}
+	got, err := c.install(ctx, f, m)
+	if err == nil && got.ID != in.ID {
+		err = errors.New("the store now holds something else under this version")
+	}
+	return err
+}
+
+func (c *Config) fetchManifest(ctx context.Context, f *Follow, version string) (m release.Manifest, sum string, err error) {
+	doc, err := c.stores[f.Store].Manifest(ctx, f.App, version)
+	if err != nil {
+		return m, "", fmt.Errorf("%s: %w", version, err)
+	}
+	sum, err = release.Open(release.KindManifest, doc, c.keys, &m)
+	if err == nil && (m.App != f.App || m.Version != version) {
+		err = fmt.Errorf("store returned the manifest of %s %s", m.App, m.Version)
+	}
+	return m, sum, err
 }
 
 func (c *Config) stageOne(ctx context.Context, st *State, f *Follow) (*Installed, int64, error) {
@@ -72,20 +104,15 @@ func (c *Config) stageOne(ctx context.Context, st *State, f *Follow) (*Installed
 		return nil, seq, fmt.Errorf("%s is blocked: %s", version, why)
 	}
 	if t := st.Trial; t != nil {
-		if in, ok := t.Set[f.App]; ok && in.Version == version {
+		if in, ok := t.Set[f.App]; ok && in.Version == version && c.intact(in) {
 			return &in, seq, nil // already downloaded
 		}
 	}
-	doc, err := s.Manifest(ctx, f.App, version)
-	if err != nil {
-		return nil, seq, fmt.Errorf("%s: %w", version, err)
-	}
-	var m release.Manifest
-	got, err := release.Open(release.KindManifest, doc, c.keys, &m)
+	m, got, err := c.fetchManifest(ctx, f, version)
 	if err != nil {
 		return nil, seq, err
 	}
-	if m.App != f.App || m.Version != version || sum != "" && got != sum {
+	if sum != "" && got != sum {
 		return nil, seq, fmt.Errorf("manifest of %s does not match its channel", version)
 	}
 	if isService := c.Service == f; isService != (m.Run != nil) {
@@ -109,8 +136,11 @@ func (c *Config) install(ctx context.Context, f *Follow, m release.Manifest) (*I
 		return nil, err
 	}
 	in := &Installed{App: m.App, Version: m.Version, ID: m.Version + "-" + a.SHA256[:12]}
-	if _, err := os.Stat(c.home(*in)); err == nil {
+	if c.intact(*in) {
 		return in, nil
+	}
+	if err := os.RemoveAll(c.home(*in)); err != nil { // damaged leftovers, if any
+		return nil, err
 	}
 	parent := filepath.Dir(c.home(*in))
 	if err := os.MkdirAll(parent, 0o755); err != nil {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -31,8 +32,11 @@ type entry struct{ src, dst string }
 
 // Pack writes the archive and returns the total size of its contents. The same input always
 // produces the same bytes: no timestamps, owners or directory order leak in.
-func Pack(w io.Writer, root string, files []File) (int64, error) {
-	entries, err := collect(root, files)
+//
+// Files that usually hold secrets, and .git, are left out unless they are named exactly in
+// files. note is told about each.
+func Pack(w io.Writer, root string, files []File, note func(string)) (int64, error) {
+	entries, err := collect(root, files, note)
 	if err != nil {
 		return 0, err
 	}
@@ -49,7 +53,34 @@ func Pack(w io.Writer, root string, files []File) (int64, error) {
 	return total, errors.Join(tw.Close(), gz.Close())
 }
 
-func collect(root string, files []File) ([]entry, error) {
+var secretNames = map[string]bool{
+	".env": true, ".npmrc": true, ".netrc": true, ".pypirc": true, ".git-credentials": true,
+	"id_rsa": true, "id_ecdsa": true, "id_ed25519": true,
+}
+
+var pemKey = regexp.MustCompile(`-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----`)
+
+// secret judges a file by its name, and by whether it starts like a private key.
+func secret(root, path string) bool {
+	path = filepath.ToSlash(path)
+	name := path[strings.LastIndex(path, "/")+1:]
+	if kind, ok := strings.CutPrefix(name, ".env."); ok {
+		return kind != "example" && kind != "sample" && kind != "template"
+	}
+	if secretNames[name] {
+		return true
+	}
+	f, err := os.Open(filepath.Join(root, path))
+	if err != nil {
+		return false // reported when it is packed
+	}
+	defer f.Close()
+	head := make([]byte, 4096)
+	n, _ := io.ReadFull(f, head)
+	return pemKey.Match(head[:n])
+}
+
+func collect(root string, files []File, note func(string)) ([]entry, error) {
 	byDst := map[string]string{}
 	put := func(src, dst string) error {
 		dst = path.Clean(filepath.ToSlash(dst))
@@ -74,6 +105,10 @@ func collect(root string, files []File) ([]entry, error) {
 			return nil, fmt.Errorf("files: nothing matches %q (did the build run?)", f.From)
 		}
 		for _, src := range matches {
+			if rel, _ := filepath.Rel(root, src); rel != filepath.Clean(f.From) && (secret(root, rel) || rel == ".git") {
+				note(rel)
+				continue
+			}
 			dst := f.To
 			if dst == "" {
 				if dst, err = filepath.Rel(root, src); err != nil {
@@ -96,8 +131,21 @@ func collect(root string, files []File) ([]entry, error) {
 				continue
 			}
 			err = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
+				if err != nil {
 					return err
+				}
+				if d.Name() == ".git" && p != src {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if d.IsDir() {
+					return nil
+				}
+				if inProject, _ := filepath.Rel(root, p); secret(root, inProject) {
+					note(inProject)
+					return nil
 				}
 				rel, err := filepath.Rel(src, p)
 				if err != nil {

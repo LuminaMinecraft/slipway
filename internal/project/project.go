@@ -38,6 +38,8 @@ type Project struct {
 	// OldKeys are public keys used before the current signing key. They are only needed while
 	// rotating, to read what is already in the store.
 	OldKeys []string `json:"oldKeys,omitempty"`
+
+	hint string // what Init could not work out
 }
 
 // Signer signs new documents and knows which keys to accept when reading existing ones.
@@ -177,7 +179,15 @@ func (p *Project) Pack(ctx context.Context, dir, version, target, out string, bu
 	if err != nil {
 		return "", err
 	}
-	unpacked, err := bundle.Pack(f, dir, p.Files)
+	leftOut := 0
+	unpacked, err := bundle.Pack(f, dir, p.Files, func(path string) {
+		if leftOut++; leftOut <= 10 {
+			fmt.Fprintf(os.Stderr, "note: %s may hold secrets and is left out; to ship it anyway, name it in files\n", path)
+		}
+	})
+	if leftOut > 10 {
+		fmt.Fprintf(os.Stderr, "note: and %d more files like these\n", leftOut-10)
+	}
 	if err := errors.Join(err, f.Close()); err != nil {
 		os.Remove(path)
 		return "", err
@@ -224,7 +234,7 @@ func (p *Project) Publish(ctx context.Context, s store.Store, key Signer, versio
 	if err != nil {
 		return err
 	}
-	m := release.Manifest{Schema: release.Schema, App: p.App, Version: version, Created: time.Now().UTC().Truncate(time.Second)}
+	m := release.Manifest{Schema: release.Schema, App: p.App, Version: version, Created: time.Now().UTC()}
 	var files []string
 	for _, path := range found {
 		b, err := os.ReadFile(path)
@@ -318,7 +328,9 @@ func mayMove(ctx context.Context, s store.Reader, key Signer, now *release.Point
 		if err := errors.Join(err, err2); err != nil {
 			return err
 		}
-		order = mine.Created.Compare(current.Created)
+		if order = mine.Created.Compare(current.Created); order == 0 {
+			order = -1 // cannot tell, so a person has to
+		}
 	}
 	if order < 0 {
 		return fmt.Errorf("%s is on %s, which is newer than %s; to go back on purpose, use slipway promote, or publish to another channel", now.Channel, now.Version, version)

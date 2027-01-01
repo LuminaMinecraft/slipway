@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -37,7 +38,7 @@ On a server (all take -config FILE, default slipway.agent.json):
   check                              look for updates now
   rollback  [-app NAME]              go back to the previous version and block this one
   unblock   [-app NAME] -version V   allow a blocked version to be tried again
-  fetch     -to DIR                  verify and unpack without running (images, init containers)
+  fetch     -to DIR [-version V]     verify and unpack without running (images, init containers)
 
 Secrets come from the environment, or from a file named by the same variable plus _FILE:
   SLIPWAY_SIGNING_KEY   private key, needed to publish and promote
@@ -63,12 +64,15 @@ func main() {
 }
 
 func dispatch(ctx context.Context, cmd string, args []string) (int, error) {
-	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	switch cmd {
 	case "init":
 		app := fs.String("app", "", "app name (default: folder name)")
 		kind := fs.String("kind", project.KindService, "service, plugin or library")
-		fs.Parse(args)
+		if err := parse(fs, args); err != nil {
+			return 2, err
+		}
 		stack, err := project.Init(".", *app, *kind)
 		if err == nil {
 			fmt.Printf("wrote %s for a %s %s; check the commands in it before you rely on them\n", project.FileName, stack, *kind)
@@ -76,10 +80,14 @@ func dispatch(ctx context.Context, cmd string, args []string) (int, error) {
 		return 0, err
 	case "keygen":
 		out := fs.String("out", "", "private key file (default: slipway/signing.key in your user config folder)")
-		fs.Parse(args)
+		if err := parse(fs, args); err != nil {
+			return 2, err
+		}
 		return 0, keygen(*out)
 	case "pubkey":
-		fs.Parse(args)
+		if err := parse(fs, args); err != nil {
+			return 2, err
+		}
 		key, err := signingKey()
 		if err == nil {
 			fmt.Println(release.FormatPublic(key.Public().(ed25519.PublicKey)))
@@ -90,6 +98,9 @@ func dispatch(ctx context.Context, cmd string, args []string) (int, error) {
 	case "run", "status", "check", "rollback", "unblock", "fetch":
 		return server(ctx, cmd, fs, args)
 	case "version", "-v", "--version":
+		if err := parse(fs, args); err != nil {
+			return 2, err
+		}
 		fmt.Println("slipway", version)
 		return 0, nil
 	case "help", "-h", "--help":
@@ -98,6 +109,23 @@ func dispatch(ctx context.Context, cmd string, args []string) (int, error) {
 	}
 	fmt.Fprint(os.Stderr, usage)
 	return 2, fmt.Errorf("unknown command %q", cmd)
+}
+
+// parse accepts options only. Without the check for leftovers, "status oops -config X" would
+// quietly ignore -config, because options end at the first other word.
+func parse(fs *flag.FlagSet, args []string) error {
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Print(usage)
+		os.Exit(0)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w; see slipway help", fs.Name(), err)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%s: did not expect %q; options are written as -name value, see slipway help", fs.Name(), fs.Arg(0))
+	}
+	return nil
 }
 
 func signingKey() (ed25519.PrivateKey, error) {
@@ -157,7 +185,9 @@ func build(ctx context.Context, cmd string, fs *flag.FlagSet, args []string) err
 	channel := fs.String("channel", "", "comma-separated channels (default: from the version, so 1.2.0-rc.1 goes to rc)")
 	storeSpec := fs.String("store", "", "overrides the store in slipway.json")
 	noBuild := fs.Bool("skip-build", false, "pack what is already built")
-	fs.Parse(args)
+	if err := parse(fs, args); err != nil {
+		return err
+	}
 	if *v == "" {
 		return errors.New("-version is required")
 	}
@@ -181,6 +211,9 @@ func build(ctx context.Context, cmd string, fs *flag.FlagSet, args []string) err
 		}
 	}
 	channels := strings.Split(*channel, ",")
+	if len(p.Registry) > 0 && len(channels) > 1 {
+		return errors.New("a registry takes one channel at a time; publish to one, then to the other")
+	}
 	if len(p.Files) > 0 {
 		if *storeSpec == "" {
 			*storeSpec = p.Store
@@ -226,7 +259,9 @@ func server(ctx context.Context, cmd string, fs *flag.FlagSet, args []string) (i
 	app := fs.String("app", "", "which app, if several are followed")
 	v := fs.String("version", "", "version")
 	to := fs.String("to", "", "destination folder")
-	fs.Parse(args)
+	if err := parse(fs, args); err != nil {
+		return 2, err
+	}
 	cfg, err := agent.LoadConfig(*path)
 	if err != nil {
 		return 1, err
@@ -241,6 +276,12 @@ func server(ctx context.Context, cmd string, fs *flag.FlagSet, args []string) (i
 	case "fetch":
 		if *to == "" {
 			return 1, errors.New("-to is required")
+		}
+		if *v != "" {
+			if cfg.Service == nil {
+				return 1, errors.New("-version needs a service in the config; pin plugins there instead")
+			}
+			cfg.Service.Pin = *v
 		}
 		got, err := agent.Fetch(ctx, cfg, *to)
 		for name, m := range got {

@@ -15,9 +15,11 @@ One static binary for Linux and macOS, no dependencies.
    exact files you already tested: `slipway promote -version 1.4.0-rc.1 -channel stable`.
 4. Each server notices within a minute, checks signature and hashes, and starts the new version
    **next to** the old one.
-5. **Ready?** New connections move over, open ones finish on the old version, then it stops.
+5. **Ready?** New connections move over. Open ones get up to `drain` (30 seconds) to finish on the
+   old version, then it stops.
 6. **Not ready?** Nobody was ever sent to it. The version is blocked and you get a message.
-7. **Crashes later?** Three crashes in the first 10 minutes also send it back.
+7. **Crashes later?** Three crashes in the first 10 minutes also block it, and the previous version
+   comes back.
 
 Publishing never moves a channel to an older version, so re-running an old CI job is harmless.
 
@@ -28,9 +30,9 @@ it everywhere.
 
 | `slipway init -kind` | For | Updates |
 |---|---|---|
-| `service` | APIs, bots, workers, game servers | live, or on restart if `exclusive` |
+| `service` | APIs, bots, workers, game servers | live if the server config has `listen` and the app is not `exclusive`; otherwise on the next restart, or right away with `"apply": "auto"` |
 | `plugin` | files another program loads, such as Minecraft plugins | on the host's next restart, or right away with `"apply": "auto"` |
-| `library` | npm, crates.io, PyPI, Maven, Go modules | published to that registry; no server part |
+| `library` | npm, crates.io, PyPI, Maven, Go modules | published to that registry; no server part. For Rust, set the version in `Cargo.toml` first; for Gradle, do not fix one in `build.gradle`. A registry takes one channel per publish |
 
 `init` recognises Go, Rust, Node, Bun, Python, Java, Kotlin, CMake and Make, and writes plain
 commands into `slipway.json` for you to adjust. Anything else works the same way: write the build
@@ -51,8 +53,14 @@ command yourself.
 
 - `ready` can check `http`, `tcp`, a `log` line (regular expression) or an `exec` command. A bot
   with no port should use `log`.
+- `ready.fail` is a pattern for output that means failure although the program carries on. **Use it
+  for plugins:** Paper and Velocity skip a broken plugin and still say "Done". If another plugin on
+  the server prints such errors at every start, make the pattern name yours. Surest of all: let
+  your plugin print a line once it works, and use that as `ready.log`.
 - `run.exclusive: true` means two copies must never run at once. **Set it for anything that owns a
   world, a SQLite file or a bot login.**
+- `.env`, `.npmrc`, private keys and `.git` are left out of releases, with a note, unless you name
+  them exactly in `files`.
 - `run.stop` sets the signal, or a console line such as `"stdin": "stop"`.
 - `${RELEASE_DIR}`, `${DATA_DIR}` and any variable set on the server can be used in commands.
 
@@ -61,7 +69,7 @@ command yourself.
 | Host | How |
 |---|---|
 | Linux server | [`deploy/slipway.service`](deploy/slipway.service) with [`deploy/web.json`](deploy/web.json) |
-| Pterodactyl / Pelican | Put `slipway` in the server folder and set the startup command to `./slipway run -config minecraft.json` ([example](deploy/minecraft.json)). Console and stop button pass through. |
+| Pterodactyl / Pelican | New Velocity server: import [this egg](deploy/pterodactyl-egg.json). Existing server of any kind: put `slipway` in its folder and set the startup command to `./slipway run -config minecraft.json` ([example](deploy/minecraft.json)). Console and stop button pass through. |
 | Docker | slipway as entrypoint: [`deploy/Dockerfile.self-updating`](deploy/Dockerfile.self-updating) |
 | Kubernetes | Bake verified files into an image with [`deploy/Dockerfile.fixed`](deploy/Dockerfile.fixed) and let the Deployment roll out. Do not run `slipway run` there; Kubernetes already does that job. |
 
@@ -111,6 +119,8 @@ pack and publish `1.1.0`, and watch it switch. `slipway status`, `rollback` and
 
 ## Server configuration
 
+`${NAME}` is replaced by that environment variable, which is handy for panels and containers.
+
 | Key | Meaning | Default |
 |---|---|---|
 | `dir` | where slipway keeps releases and its state | required |
@@ -125,6 +135,10 @@ pack and publish `1.1.0`, and watch it switch. `slipway status`, `rollback` and
 | `restart` | `on-failure`, `always` or `never` | `on-failure` |
 | `env` | variables for the app | |
 | `proxyProtocol` | pass on the visitor's address | `false` |
+
+A plugin release may contain config files too. If you changed one on the server and an update
+changes it as well, yours stays and the new one is saved beside it as `config.yml.slipway-new`.
+Changed jars and other binary files are replaced, and yours is kept as `.slipway-old`.
 
 ## Limits worth knowing
 

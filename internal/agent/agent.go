@@ -55,13 +55,22 @@ func Run(ctx context.Context, cfg *Config, stdin io.Reader, out io.Writer) (int,
 	if err := os.MkdirAll(cfg.Data, 0o755); err != nil {
 		return 1, err
 	}
-	st, err := LoadState(cfg.Dir)
-	if err != nil {
-		return 1, err
+	st, damaged := LoadState(cfg.Dir)
+	if errors.Is(damaged, os.ErrPermission) {
+		return 1, damaged
+	}
+	if damaged != nil {
+		// Starting over loses the way back and the list of blocked versions, but the app runs.
+		_ = os.Rename(statePath(cfg.Dir), statePath(cfg.Dir)+".damaged")
+		st = &State{Apps: map[string]*AppState{}}
 	}
 	a := &agent{
 		cfg: cfg, st: st, out: out, proxies: map[string]*proxy{}, lastErr: map[string]string{},
 		log: log.New(os.Stderr, "slipway: ", log.LstdFlags|log.Lmsgprefix),
+	}
+	if damaged != nil {
+		a.log.Printf("%v; starting over as a new server", damaged)
+		a.notify("%v; starting over as a new server", damaged)
 	}
 	quit, stopping := context.WithCancel(ctx)
 	defer stopping()
@@ -109,7 +118,7 @@ func (a *agent) boot(ctx context.Context) {
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 	}
-	a.absorb(a.cfg.stage(ctx, a.st.clone()))
+	a.absorb(a.cfg.stage(ctx, a.st.clone(), true))
 	a.cfg.prune(a.st)
 }
 
@@ -159,8 +168,12 @@ func (a *agent) loop(ctx context.Context) (int, error) {
 			a.checkNow = true
 		case <-requests.C:
 			a.serveRequest()
-			if a.cur != nil && !a.routed && !a.overdue.IsZero() && time.Now().After(a.overdue) {
-				a.late()
+			if a.cur != nil && !a.routed {
+				if line := a.cur.alarm.Load(); line != nil {
+					a.complained(*line)
+				} else if !a.overdue.IsZero() && time.Now().After(a.overdue) {
+					a.late()
+				}
 			}
 		}
 	}
@@ -171,7 +184,8 @@ func (a *agent) check(ctx context.Context) {
 	a.checkNow = false
 	ch, st := make(chan staged, 1), a.st.clone()
 	a.staging = ch
-	go func() { ch <- a.cfg.stage(ctx, st) }()
+	repair := a.cur == nil // never replace files under a running app
+	go func() { ch <- a.cfg.stage(ctx, st, repair) }()
 }
 
 // runnable reports whether there is a proven version to start.
@@ -218,6 +232,7 @@ func (a *agent) absorb(res staged) {
 		in, ok := res.want[f.App]
 		if !ok && old != nil && res.errs[f.App] != nil {
 			in, ok = old.Set[f.App]
+			ok = ok && (f.Pin == "" || f.Pin == in.Version) // the pin may be newer than the trial
 		}
 		st := a.st.app(f.App)
 		if !ok || st.Bad[in.Version] != "" || st.Active != nil && st.Active.ID == in.ID {
@@ -366,12 +381,15 @@ func (a *agent) cover(live bool) (stop func()) {
 }
 
 func (a *agent) start(set map[string]Installed, live bool) (*instance, error) {
-	if !live {
-		if err := a.cfg.syncPlugins(set); err != nil {
-			return nil, fmt.Errorf("plugins: %w", err)
+	inst, err := a.cfg.launchAfter(set, a.out, func() error {
+		if live {
+			return nil
 		}
-	}
-	inst, err := a.cfg.launch(set, a.out)
+		if err := a.cfg.syncPlugins(set, a.log.Printf); err != nil {
+			return fmt.Errorf("plugins: %w", err)
+		}
+		return nil
+	})
 	if err == nil && !live {
 		a.console.attach(inst)
 	}
@@ -380,7 +398,15 @@ func (a *agent) start(set map[string]Installed, live bool) (*instance, error) {
 
 func (a *agent) passTrial(inst *instance, live bool) {
 	t := a.st.Trial
-	a.st.Probation = &Probation{Since: time.Now()}
+	watched := &Probation{Since: time.Now()}
+	if p := a.st.Probation; p != nil && time.Since(p.Since) < probationTime {
+		for _, app := range p.Apps { // still under suspicion if something crashes now
+			if _, again := t.Set[app]; !again {
+				watched.Apps = append(watched.Apps, app)
+			}
+		}
+	}
+	a.st.Probation = watched
 	for app, in := range t.Set {
 		s := a.st.app(app)
 		a.st.Probation.Apps = append(a.st.Probation.Apps, app)
@@ -438,6 +464,14 @@ func (a *agent) failTrial(err error) {
 // resume starts the proven version. Visitors are held until it is ready, however long that
 // takes: it worked before, so what is missing is probably something it depends on.
 func (a *agent) resume(ctx context.Context) {
+	if s := a.st.app(a.serviceName()); a.cfg.Service != nil && !a.cfg.intact(*s.Active) && s.Previous != nil && a.cfg.intact(*s.Previous) {
+		// The store could not replace it either. An older working version beats none, and the
+		// next check offers the newer one again.
+		a.log.Printf("the files of %s are damaged; going back to %s", s.Active.Version, s.Previous.Version)
+		a.notify("the files of %s are damaged; going back to %s", s.Active.Version, s.Previous.Version)
+		s.Active, s.Previous = s.Previous, nil
+		a.save()
+	}
 	set := a.active()
 	inst, err := a.start(set, false)
 	if err != nil {
@@ -448,6 +482,23 @@ func (a *agent) resume(ctx context.Context) {
 	a.cur, a.routed = inst, false
 	a.overdue = time.Now().Add(inst.run.Ready.Timeout.Or(60 * time.Second))
 	go inst.watchReady(ctx)
+}
+
+// complained handles a proven version that prints what ready.fail describes. Shortly after an
+// update that counts as a crash. Later it is only reported: the program runs, and restarting it
+// over and over would make things worse.
+func (a *agent) complained(line string) {
+	if p := a.st.Probation; p != nil && time.Since(p.Since) < probationTime {
+		a.log.Printf("%s said: %s; restarting it", describe(a.cur.set), line)
+		a.halt()
+		a.crashed()
+		return
+	}
+	a.log.Printf("running %s, although it said: %s", describe(a.cur.set), line)
+	a.notify("%s runs, but said: %s", describe(a.cur.set), line)
+	a.route(a.cur)
+	a.cur.settled.Store(true)
+	a.routed = true
 }
 
 // late reports a proven version that does not become ready. Shortly after an update the update
@@ -512,6 +563,9 @@ func (a *agent) giveUp() bool {
 	for app, in := range bad {
 		s := a.st.app(app)
 		s.Bad[in.Version] = fmt.Sprintf("crashed %d times within %s of the update", probationCrashes, probationTime)
+		if len(bad) > 1 {
+			s.Bad[in.Version] += "; updated together: " + describe(bad)
+		}
 		s.Active, s.Previous = s.Previous, nil
 	}
 	a.crashes, a.retryAt = 0, time.Time{}
@@ -643,7 +697,11 @@ func (a *agent) notify(format string, args ...any) {
 // Fetch verifies and unpacks the current versions into to without running anything. It is for
 // image builds and init containers, where the platform does the restarting.
 func Fetch(ctx context.Context, cfg *Config, to string) (map[string]release.Manifest, error) {
-	res := cfg.stage(ctx, &State{Apps: map[string]*AppState{}})
+	if old, err := os.ReadDir(to); err == nil && len(old) > 0 {
+		// Mixing two versions would leave files behind that the new one no longer has.
+		return nil, fmt.Errorf("%s is not empty; fetch into a new folder and swap them", to)
+	}
+	res := cfg.stage(ctx, &State{Apps: map[string]*AppState{}}, false)
 	out := map[string]release.Manifest{}
 	for _, f := range cfg.follows() {
 		if err := res.errs[f.App]; err != nil {

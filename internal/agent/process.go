@@ -35,9 +35,11 @@ type instance struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	started time.Time
-	logged  atomic.Bool   // ready.log has matched
-	done    chan struct{} // closed once the process has ended
+	logged  atomic.Bool            // ready.log has matched
+	alarm   atomic.Pointer[string] // the first line that matched ready.fail
+	done    chan struct{}          // closed once the process has ended
 	code    int
+	settled atomic.Bool   // nobody waits for ready.log or ready.fail any more
 	ready   chan struct{} // closed by watchReady
 }
 
@@ -62,6 +64,12 @@ func expand(s string, env map[string]string) (string, error) {
 
 // launch starts the program described by set. Each copy gets its own private ports.
 func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, error) {
+	return c.launchAfter(set, out, func() error { return nil })
+}
+
+// launchAfter runs prepare once it is certain that no earlier copy is left, and before starting
+// the new one. Files that the program loads may only be changed at that moment.
+func (c *Config) launchAfter(set map[string]Installed, out io.Writer, prepare func() error) (*instance, error) {
 	i := &instance{set: set, ports: map[string]string{}, done: make(chan struct{}), ready: make(chan struct{})}
 	home := c.Data
 	if c.Service != nil {
@@ -151,10 +159,22 @@ func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, err
 	dieWithParent(i.cmd.SysProcAttr, i.run.Stop.Sig())
 	i.cmd.WaitDelay = 5 * time.Second
 	i.cmd.Stdout, i.cmd.Stderr = out, out
-	if i.run.Ready.Log != "" {
-		re := regexp.MustCompile(i.run.Ready.Log)
-		i.cmd.Stdout = &watcher{w: out, re: re, hit: &i.logged}
-		i.cmd.Stderr = &watcher{w: out, re: re, hit: &i.logged}
+	if r := i.run.Ready; r.Log != "" || r.Fail != "" {
+		ready, fail := regexp.MustCompile(r.Log), regexp.MustCompile(r.Fail)
+		see := func(line []byte) (done bool) {
+			if r.Fail != "" && fail.Match(line) {
+				text := strings.TrimSpace(string(line[:min(len(line), 300)]))
+				i.alarm.CompareAndSwap(nil, &text)
+			}
+			if r.Log != "" && ready.Match(line) {
+				i.logged.Store(true)
+			}
+			// Later lines matter only while the start is being judged.
+			return i.settled.Load() || r.Fail == "" && i.logged.Load()
+		}
+		both := &lockedWriter{w: out}
+		i.cmd.Stdout = &watcher{w: both, see: see}
+		i.cmd.Stderr = &watcher{w: both, see: see}
 	}
 	if i.stdin, err = i.cmd.StdinPipe(); err != nil {
 		return nil, err
@@ -164,6 +184,9 @@ func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, err
 		return nil, err
 	}
 	defer held.Close() // the app keeps its own copy
+	if err := prepare(); err != nil {
+		return nil, err
+	}
 	i.cmd.ExtraFiles = []*os.File{held}
 	started := make(chan error)
 	go func() {
@@ -278,6 +301,7 @@ func (i *instance) waitExit(d time.Duration) bool {
 
 // await returns nil once the app is ready and has then survived the hold time.
 func (i *instance) await(ctx context.Context) error {
+	defer i.settled.Store(true)
 	timeout := i.run.Ready.Timeout.Or(60 * time.Second)
 	deadline := time.After(timeout)
 	tick := time.NewTicker(200 * time.Millisecond)
@@ -286,6 +310,9 @@ func (i *instance) await(ctx context.Context) error {
 		err := i.check(ctx)
 		if i.exited() {
 			return fmt.Errorf("exited with code %d before it was ready", i.code)
+		}
+		if line := i.alarm.Load(); line != nil {
+			return fmt.Errorf("it said: %s", *line)
 		}
 		if err == nil {
 			break
@@ -302,20 +329,36 @@ func (i *instance) await(ctx context.Context) error {
 		case <-tick.C:
 		}
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-i.done:
-		return fmt.Errorf("became ready, then exited with code %d", i.code)
-	case <-time.After(i.run.Ready.Hold.Or(5 * time.Second)):
-		return nil
+	survived := time.After(i.run.Ready.Hold.Or(5 * time.Second))
+	for {
+		if line := i.alarm.Load(); line != nil {
+			return fmt.Errorf("it said: %s", *line)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-i.done:
+			return fmt.Errorf("became ready, then exited with code %d", i.code)
+		case <-survived:
+			if line := i.alarm.Load(); line != nil {
+				return fmt.Errorf("it said: %s", *line)
+			}
+			return nil
+		case <-tick.C:
+		}
 	}
 }
 
-// watchReady keeps checking, for as long as it takes, and closes ready on success.
+// watchReady keeps checking, for as long as it takes, and closes ready on success. Output that
+// means failure ends it; the main loop then decides what to do.
 func (i *instance) watchReady(ctx context.Context) {
 	for {
-		if i.check(ctx) == nil && !i.exited() {
+		err := i.check(ctx)
+		if i.alarm.Load() != nil {
+			return
+		}
+		if err == nil && !i.exited() {
+			i.settled.Store(true)
 			close(i.ready)
 			return
 		}
@@ -331,7 +374,7 @@ func (i *instance) watchReady(ctx context.Context) {
 
 var probe = &http.Client{
 	Timeout:       5 * time.Second,
-	Transport:     &http.Transport{DisableKeepAlives: true},
+	Transport:     &http.Transport{DisableKeepAlives: true, DialContext: dialApp},
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
@@ -341,7 +384,7 @@ func (i *instance) check(ctx context.Context) error {
 		return fmt.Errorf("no output line matches %q", r.Log)
 	}
 	if r.TCP != "" {
-		c, err := net.DialTimeout("tcp", r.TCP, 2*time.Second)
+		c, err := dialApp(ctx, "tcp", r.TCP)
 		if err != nil {
 			return err
 		}
@@ -371,17 +414,29 @@ func (i *instance) check(ctx context.Context) error {
 	return nil
 }
 
-// watcher passes output through and looks for the ready line.
+// lockedWriter lets stdout and stderr share one destination.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// watcher passes output through and shows each line to see, until that returns true.
 type watcher struct {
 	w    io.Writer
-	re   *regexp.Regexp
-	hit  *atomic.Bool
+	see  func(line []byte) bool
+	done bool
 	line []byte
 }
 
 func (w *watcher) Write(p []byte) (int, error) {
 	n, err := w.w.Write(p)
-	if w.hit.Load() {
+	if w.done {
 		return n, err
 	}
 	w.line = append(w.line, p...)
@@ -390,9 +445,8 @@ func (w *watcher) Write(p []byte) (int, error) {
 		if k < 0 {
 			break
 		}
-		if w.re.Match(w.line[:k]) {
-			w.hit.Store(true)
-			w.line = nil
+		if w.see(w.line[:k]) {
+			w.done, w.line = true, nil
 			return n, err
 		}
 		w.line = w.line[k+1:]

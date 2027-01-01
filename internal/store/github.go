@@ -273,6 +273,10 @@ func (g *gitHub) SetPointer(ctx context.Context, app, channel string, _ []byte, 
 	if err != nil {
 		return err
 	}
+	// The name alone is not enough: once an old pointer is tidied away, its name is free again.
+	if now := pointers(r, channel); len(now) > 0 && now[0].seq >= seq {
+		return ErrConflict
+	}
 	name := fmt.Sprintf("%s.%d.json", channel, seq)
 	for _, a := range r.Assets { // left behind by an upload that was cut off
 		if a.Name == name && a.State != "uploaded" && time.Since(a.Created) > 5*time.Minute {
