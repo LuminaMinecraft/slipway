@@ -64,6 +64,12 @@ func expand(s string, env map[string]string) (string, error) {
 
 // launch starts the program described by set. Each copy gets its own private ports.
 func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, error) {
+	return c.launchAfter(set, out, func() error { return nil })
+}
+
+// launchAfter runs prepare once it is certain that no earlier copy is left, and before starting
+// the new one. Files that the program loads may only be changed at that moment.
+func (c *Config) launchAfter(set map[string]Installed, out io.Writer, prepare func() error) (*instance, error) {
 	i := &instance{set: set, ports: map[string]string{}, done: make(chan struct{}), ready: make(chan struct{})}
 	home := c.Data
 	if c.Service != nil {
@@ -166,8 +172,9 @@ func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, err
 			// Later lines matter only while the start is being judged.
 			return i.settled.Load() || r.Fail == "" && i.logged.Load()
 		}
-		i.cmd.Stdout = &watcher{w: out, see: see}
-		i.cmd.Stderr = &watcher{w: out, see: see}
+		both := &lockedWriter{w: out}
+		i.cmd.Stdout = &watcher{w: both, see: see}
+		i.cmd.Stderr = &watcher{w: both, see: see}
 	}
 	if i.stdin, err = i.cmd.StdinPipe(); err != nil {
 		return nil, err
@@ -177,6 +184,9 @@ func (c *Config) launch(set map[string]Installed, out io.Writer) (*instance, err
 		return nil, err
 	}
 	defer held.Close() // the app keeps its own copy
+	if err := prepare(); err != nil {
+		return nil, err
+	}
 	i.cmd.ExtraFiles = []*os.File{held}
 	started := make(chan error)
 	go func() {
@@ -339,10 +349,15 @@ func (i *instance) await(ctx context.Context) error {
 	}
 }
 
-// watchReady keeps checking, for as long as it takes, and closes ready on success.
+// watchReady keeps checking, for as long as it takes, and closes ready on success. Output that
+// means failure ends it; the main loop then decides what to do.
 func (i *instance) watchReady(ctx context.Context) {
 	for {
-		if i.check(ctx) == nil && !i.exited() {
+		err := i.check(ctx)
+		if i.alarm.Load() != nil {
+			return
+		}
+		if err == nil && !i.exited() {
 			i.settled.Store(true)
 			close(i.ready)
 			return
@@ -397,6 +412,18 @@ func (i *instance) check(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// lockedWriter lets stdout and stderr share one destination.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 // watcher passes output through and shows each line to see, until that returns true.

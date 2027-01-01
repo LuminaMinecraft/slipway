@@ -189,9 +189,11 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 			continue
 		}
 		var err error
-		if now, _, herr := sumFile(root.FS(), path); herr == nil && all[path].Sum != "" && now != all[path].Sum {
-			note("%s was changed on this server and is no longer part of a release; it is now %s.slipway-old", path, path)
-			err = root.Rename(path, path+".slipway-old")
+		if now, _, herr := sumFile(root.FS(), path); herr == nil && now != all[path].Sum {
+			// Changed here, or not known to be ours for certain.
+			aside := spare(root, path+".slipway-old")
+			note("%s was changed on this server and is no longer part of a release; it is now %s", path, aside)
+			err = root.Rename(path, aside)
 		} else {
 			err = root.Remove(path)
 		}
@@ -223,10 +225,14 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 			continue
 		case text: // such as a config file: the server's version stays in use
 			to = path + ".slipway-new"
+			if offered, _, err := sumFile(root.FS(), to); err == nil && offered != released {
+				to = spare(root, to)
+			}
 			note("%s was changed on this server and stays as it is; the new version is %s", path, to)
 		default: // such as a jar: an old one would break the update
-			note("%s was changed on this server and is replaced; the old one is %s.slipway-old", path, path)
-			if err := root.Rename(path, path+".slipway-old"); err != nil {
+			aside := spare(root, path+".slipway-old")
+			note("%s was changed on this server and is replaced; the old one is %s", path, aside)
+			if err := root.Rename(path, aside); err != nil {
 				return err
 			}
 		}
@@ -254,6 +260,17 @@ func (c *Config) syncPlugins(set map[string]Installed, note func(string, ...any)
 		return err
 	}
 	return c.saveOwned(next)
+}
+
+// spare returns name, or name.2 and so on if that exists: nothing put aside is ever overwritten.
+func spare(root *os.Root, name string) string {
+	try := name
+	for n := 2; ; n++ {
+		if _, err := root.Lstat(try); errors.Is(err, os.ErrNotExist) {
+			return try
+		}
+		try = fmt.Sprintf("%s.%d", name, n)
+	}
 }
 
 // releasedSum looks up what a file was like in the release that put it there.

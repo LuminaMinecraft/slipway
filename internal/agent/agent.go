@@ -168,8 +168,12 @@ func (a *agent) loop(ctx context.Context) (int, error) {
 			a.checkNow = true
 		case <-requests.C:
 			a.serveRequest()
-			if a.cur != nil && !a.routed && !a.overdue.IsZero() && time.Now().After(a.overdue) {
-				a.late()
+			if a.cur != nil && !a.routed {
+				if line := a.cur.alarm.Load(); line != nil {
+					a.complained(*line)
+				} else if !a.overdue.IsZero() && time.Now().After(a.overdue) {
+					a.late()
+				}
 			}
 		}
 	}
@@ -228,6 +232,7 @@ func (a *agent) absorb(res staged) {
 		in, ok := res.want[f.App]
 		if !ok && old != nil && res.errs[f.App] != nil {
 			in, ok = old.Set[f.App]
+			ok = ok && (f.Pin == "" || f.Pin == in.Version) // the pin may be newer than the trial
 		}
 		st := a.st.app(f.App)
 		if !ok || st.Bad[in.Version] != "" || st.Active != nil && st.Active.ID == in.ID {
@@ -376,12 +381,15 @@ func (a *agent) cover(live bool) (stop func()) {
 }
 
 func (a *agent) start(set map[string]Installed, live bool) (*instance, error) {
-	if !live {
-		if err := a.cfg.syncPlugins(set, a.log.Printf); err != nil {
-			return nil, fmt.Errorf("plugins: %w", err)
+	inst, err := a.cfg.launchAfter(set, a.out, func() error {
+		if live {
+			return nil
 		}
-	}
-	inst, err := a.cfg.launch(set, a.out)
+		if err := a.cfg.syncPlugins(set, a.log.Printf); err != nil {
+			return fmt.Errorf("plugins: %w", err)
+		}
+		return nil
+	})
 	if err == nil && !live {
 		a.console.attach(inst)
 	}
@@ -390,7 +398,15 @@ func (a *agent) start(set map[string]Installed, live bool) (*instance, error) {
 
 func (a *agent) passTrial(inst *instance, live bool) {
 	t := a.st.Trial
-	a.st.Probation = &Probation{Since: time.Now()}
+	watched := &Probation{Since: time.Now()}
+	if p := a.st.Probation; p != nil && time.Since(p.Since) < probationTime {
+		for _, app := range p.Apps { // still under suspicion if something crashes now
+			if _, again := t.Set[app]; !again {
+				watched.Apps = append(watched.Apps, app)
+			}
+		}
+	}
+	a.st.Probation = watched
 	for app, in := range t.Set {
 		s := a.st.app(app)
 		a.st.Probation.Apps = append(a.st.Probation.Apps, app)
@@ -468,6 +484,23 @@ func (a *agent) resume(ctx context.Context) {
 	go inst.watchReady(ctx)
 }
 
+// complained handles a proven version that prints what ready.fail describes. Shortly after an
+// update that counts as a crash. Later it is only reported: the program runs, and restarting it
+// over and over would make things worse.
+func (a *agent) complained(line string) {
+	if p := a.st.Probation; p != nil && time.Since(p.Since) < probationTime {
+		a.log.Printf("%s said: %s; restarting it", describe(a.cur.set), line)
+		a.halt()
+		a.crashed()
+		return
+	}
+	a.log.Printf("running %s, although it said: %s", describe(a.cur.set), line)
+	a.notify("%s runs, but said: %s", describe(a.cur.set), line)
+	a.route(a.cur)
+	a.cur.settled.Store(true)
+	a.routed = true
+}
+
 // late reports a proven version that does not become ready. Shortly after an update the update
 // is the likely cause, so it counts as a crash and can lead back to the previous version.
 func (a *agent) late() {
@@ -530,6 +563,9 @@ func (a *agent) giveUp() bool {
 	for app, in := range bad {
 		s := a.st.app(app)
 		s.Bad[in.Version] = fmt.Sprintf("crashed %d times within %s of the update", probationCrashes, probationTime)
+		if len(bad) > 1 {
+			s.Bad[in.Version] += "; updated together: " + describe(bad)
+		}
 		s.Active, s.Previous = s.Previous, nil
 	}
 	a.crashes, a.retryAt = 0, time.Time{}
