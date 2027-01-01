@@ -48,6 +48,8 @@ func testApp() {
 	switch string(mode) {
 	case "exit":
 		os.Exit(3)
+	case "complains":
+		fmt.Println("[ERROR]: Unable to load plugin shop.jar")
 	case "exit-0":
 		os.Exit(0)
 	case "hang":
@@ -593,5 +595,24 @@ func TestConfigFromEnvironment(t *testing.T) {
 	os.WriteFile(path, []byte(`{"dir":"x","store":"${NOT_SET}","keys":["${MY_KEY}"],"service":{"app":"web"}}`), 0o644)
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "NOT_SET") {
 		t.Errorf("a missing variable went unnoticed: %v", err)
+	}
+}
+
+func TestOutputThatMeansFailure(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	run := appRun()
+	run.Ready.Fail = "Unable to load plugin"
+	f.publish("web", "1", map[string]string{"mode": ""}, run, "stable")
+	c := f.config(Config{})
+	f.start(c, nil)
+	f.serves("1")
+	f.publish("web", "2", map[string]string{"mode": "complains"}, run, "stable")
+	f.blocked(c, "web", "2")
+	if why := f.state(c).app("web").Bad["2"]; !strings.Contains(why, "shop.jar") {
+		t.Errorf("the reason does not show the line: %s", why)
+	}
+	if got := f.get("/"); got != "1" {
+		t.Errorf("serving %q", got)
 	}
 }

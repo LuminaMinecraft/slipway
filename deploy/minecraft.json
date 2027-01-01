@@ -6,7 +6,12 @@
   "run": {
     "command": ["java", "-Xmx${SERVER_MEMORY}M", "-jar", "paper.jar", "nogui"],
     "cwd": "data",
-    "ready": { "log": "Done \\(.*\\)! For help", "timeout": "5m", "hold": "10s" },
+    "ready": {
+      "log": "Done \\(.*\\)! For help",
+      "fail": "Could not load '.*plugins|Error occurred while enabling",
+      "timeout": "5m",
+      "hold": "10s"
+    },
     "stop": { "stdin": "stop", "timeout": "60s" }
   },
   "plugins": [

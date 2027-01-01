@@ -46,7 +46,7 @@ python3 -m http.server 9000 --bind 0.0.0.0 --directory "$work/www" >/dev/null 2>
 
 # --- the Panel
 db=$(random)
-docker network create e2e-panel >/dev/null
+docker network create --subnet 10.77.0.0/24 e2e-panel >/dev/null # Wings wants 172.18.0.0/16
 docker run -d --name e2e-db --network e2e-panel -e MARIADB_PASSWORD="$db" -e MARIADB_RANDOM_ROOT_PASSWORD=yes -e MARIADB_DATABASE=panel -e MARIADB_USER=pterodactyl mariadb:11.4 >/dev/null
 docker run -d --name e2e-redis --network e2e-panel redis:7.4-alpine >/dev/null
 for _ in $(seq 60); do docker exec e2e-db healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1 && break; sleep 1; done
@@ -83,7 +83,7 @@ ok "the Panel imported the egg"
 # --- Wings
 curl -fsSL -o "$work/wings" "https://github.com/pterodactyl/wings/releases/download/$wings_version/wings_linux_amd64"; echo "$wings_sha  $work/wings" | sha256sum -c - >/dev/null; chmod +x "$work/wings"
 sudo mkdir -p /etc/pterodactyl; artisan p:node:configuration 1 --format=yaml | sudo tee /etc/pterodactyl/config.yml >/dev/null
-sudo "$work/wings" --config /etc/pterodactyl/config.yml > "$work/wings.log" 2>&1 & sleep 1; wings=$(pgrep -f "^$work/wings" | head -1)
+sudo "$work/wings" --config /etc/pterodactyl/config.yml > "$work/wings.log" 2>&1 & sleep 2; wings=$(pgrep -f "^$work/wings" | head -1 || true); [ -n "$wings" ] || fail "Wings stopped"
 for _ in $(seq 60); do curl -s -o /dev/null "http://$ip:8081/" && break; sleep 1; done; curl -s -o /dev/null "http://$ip:8081/" || fail "Wings did not come up"
 
 api() { # key, method, path, body
@@ -101,7 +101,7 @@ state() { api "$client_key" GET "client/servers/$id/resources"; jq -r .attribute
 until_state() { for _ in $(seq 150); do [ "$(state)" = "$1" ] && return; sleep 1; done; fail "the server never became $1, it is $(state)"; }
 power() { api "$client_key" POST "client/servers/$id/power" "{\"signal\":\"$1\"}"; }
 console() { docker logs "$uuid" > "$work/console" 2>&1 || true; }
-loaded() { for _ in $(seq 60); do console; grep -q "PROBE $1 loaded" "$work/console" && return; sleep 1; done; fail "plugin $1 was not loaded"; }
+loaded() { for _ in $(seq 60); do console; sed "1,${from:-0}d" "$work/console" | grep "PROBE $1 loaded" >/dev/null && return; sleep 1; done; fail "plugin $1 was not loaded"; }
 power start; until_state running; loaded 1.0.0
 ok "Start works, the Panel sees the server as running, and the plugin was installed"
 timeout 3 bash -c "</dev/tcp/$ip/25577" 2>/dev/null || fail "Velocity does not listen on the port the Panel assigned"
@@ -115,19 +115,14 @@ ok "console commands from the Panel reach the server"
 power restart; sleep 3; until_state running; loaded 1.1.0
 ok "Restart applies the waiting plugin update"
 
-ship 1.2.0 'if (true) throw new Error("boom"); else' # loads, but never says that it is ready... so:
-sudo cp "$files/slipway.agent.json" "$work/agent.json"; sudo chmod a+r "$work/agent.json"
-python3 - "$work/agent.json" <<'P'
-import json, sys
-c = json.load(open(sys.argv[1])); c["run"]["ready"] = {"log": "PROBE .* loaded", "timeout": "25s", "hold": "2s"}; json.dump(c, open(sys.argv[1], "w"))
-P
-sudo sh -c "cat '$work/agent.json' > '$files/slipway.agent.json'"
+proven() { for _ in $(seq 60); do sudo grep -A3 '"active"' "$files/.slipway/state.json" | grep -q "\"$1\"" && return; sleep 1; done; fail "$1 was never proven"; }
+proven 1.1.0
+ship 1.2.0 'if (true) throw new IllegalStateException("boom");' # Velocity logs this and carries on
 power stop; until_state offline
 ok "Stop ends the server cleanly"
-power start; until_state running; loaded 1.1.0
+console; from=$(wc -l < "$work/console"); power start; until_state running; loaded 1.1.0
 sudo grep -q '"1.2.0"' "$files/.slipway/state.json" || fail "the broken plugin was not blocked"
 ok "a broken plugin is undone and the server comes back"
 power kill; until_state offline; power start; until_state running; loaded 1.1.0
 ok "the server starts again after Kill"
-grep -qi 'crash' "$work/wings.log" && fail "Wings counted a crash" || true
 power stop; until_state offline

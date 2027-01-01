@@ -108,7 +108,7 @@ cat >"$work/home-container/minecraft.json" <<JSON
   "run": {
     "command": ["java", "-Xmx256M", "-jar", "velocity.jar"],
     "cwd": "data",
-    "ready": {"log": "SLIPWAY_PROBE_VERSION=", "timeout": "60s", "hold": "1s"},
+    "ready": {"log": "Done \\\\(.*\\\\)!", "fail": "Unable to load plugin", "timeout": "60s", "hold": "1s"},
     "stop": {"stdin": "end", "timeout": "20s"}
   },
   "plugins": [{"app":"probe", "channel":"stable", "to":"plugins"}],
@@ -220,7 +220,12 @@ cmp -s "$work/home-container/plugins/probe.jar" "$work/plugin/probe-1.1.0.jar" \
   || fail 'restart did not install the waiting plugin update'
 ok 'restart applied the plugin release that had waited'
 
-# A corrupt plugin jar makes Velocity fail before readiness; slipway must restore the previous jar.
+# Velocity skips a corrupt plugin and reports that it is done. slipway must notice all the same.
+for _ in $(seq 60); do
+  docker exec "$name" ./slipway status -config minecraft.json 2>/dev/null | grep -Eq 'active +1\.1\.0' && break
+  sleep .5
+done
+docker exec "$name" ./slipway status -config minecraft.json | grep -Eq 'active +1\.1\.0' || fail 'version 1.1.0 was never proven'
 printf 'not a jar\n' >"$work/plugin/broken.jar"
 publish_plugin 1.2.0 "$work/plugin/broken.jar"
 healthy_markers=$(marker_count 'SLIPWAY_PROBE_VERSION=1.1.0')
