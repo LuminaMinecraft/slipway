@@ -8,7 +8,7 @@
     "cwd": "data",
     "ready": {
       "log": "Done \\(.*\\)! For help",
-      "fail": "Could not load '.*plugins|Error occurred while enabling",
+      "fail": "Could not load .*'plugins|Error occurred while enabling",
       "timeout": "5m",
       "hold": "10s"
     },
