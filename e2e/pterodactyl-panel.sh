@@ -101,7 +101,8 @@ state() { api "$client_key" GET "client/servers/$id/resources"; jq -r .attribute
 until_state() { for _ in $(seq 150); do [ "$(state)" = "$1" ] && return; sleep 1; done; fail "the server never became $1, it is $(state)"; }
 power() { api "$client_key" POST "client/servers/$id/power" "{\"signal\":\"$1\"}"; }
 console() { docker logs "$uuid" > "$work/console" 2>&1 || true; }
-loaded() { for _ in $(seq 60); do console; sed "1,${from:-0}d" "$work/console" | grep "PROBE $1 loaded" >/dev/null && return; sleep 1; done; fail "plugin $1 was not loaded"; }
+# Wings makes a new container for every start, so its log only covers the current one.
+loaded() { for _ in $(seq 60); do console; grep "PROBE $1 loaded" "$work/console" >/dev/null && return; sleep 1; done; fail "plugin $1 was not loaded"; }
 power start; until_state running; loaded 1.0.0
 ok "Start works, the Panel sees the server as running, and the plugin was installed"
 timeout 3 bash -c "</dev/tcp/$ip/25577" 2>/dev/null || fail "Velocity does not listen on the port the Panel assigned"
@@ -120,7 +121,7 @@ proven 1.1.0
 ship 1.2.0 'if (true) throw new IllegalStateException("boom");' # Velocity logs this and carries on
 power stop; until_state offline
 ok "Stop ends the server cleanly"
-console; from=$(wc -l < "$work/console"); power start; until_state running; loaded 1.1.0
+power start; until_state running; loaded 1.1.0
 sudo grep -q '"1.2.0"' "$files/.slipway/state.json" || fail "the broken plugin was not blocked"
 ok "a broken plugin is undone and the server comes back"
 power kill; until_state offline; power start; until_state running; loaded 1.1.0
