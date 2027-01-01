@@ -1,23 +1,30 @@
 #!/usr/bin/env bash
-# The whole thing: a real Pterodactyl Panel and Wings, our egg, and a server controlled through
-# the Panel's API. Changes the machine (Wings needs root), so it only runs in CI.
+# The whole thing: a real Pterodactyl or Pelican Panel with its Wings, our egg, and a server that
+# is controlled through the Panel's API. Usage: e2e/panel.sh pterodactyl|pelican
+# Changes the machine (Wings needs root), so it only runs in CI.
 set -euo pipefail
 [ "${CI:-}" = true ] || { echo "FAIL panel: set CI=true to run this host-changing test" >&2; exit 1; }
 root=$(cd "$(dirname "$0")/.." && pwd); work=$(mktemp -d /tmp/slipway-panel.XXXXXX)
-panel_image=ghcr.io/pterodactyl/panel:v1.15.3; wings_version=v1.13.6
-wings_sha=ce89437f232227cb7a5939e37babbdf4ec320f4b78a096ba1805840579a27ef3
+kind=${1:-pterodactyl}
+case $kind in
+  pterodactyl) panel_image=ghcr.io/pterodactyl/panel:v1.15.3; wings_repo=pterodactyl/wings; wings_version=v1.13.6
+    wings_sha=ce89437f232227cb7a5939e37babbdf4ec320f4b78a096ba1805840579a27ef3 ;;
+  pelican) panel_image=ghcr.io/pelican/panel:v1.0.1; wings_repo=pelican/wings; wings_version=v1.0.0
+    wings_sha=384c869e94ce691474efe4443bfcdd393d7fa648dc4c3fef7ed8121188a60767 ;;
+  *) echo "usage: panel.sh pterodactyl|pelican" >&2; exit 2 ;;
+esac
 api_sha_url=https://repo.papermc.io/repository/maven-public/com/velocitypowered/velocity-api/3.4.0/velocity-api-3.4.0.jar
 ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p'); panel=http://$ip:8000; web=""; wings=""; uuid=""
 random() { openssl rand -hex 16; }
 fail() {
-  echo "FAIL panel: $*"
-  [ -z "$uuid" ] || { echo "--- server"; docker logs "$uuid" 2>&1 | tail -40; sudo ls -la "/var/lib/pterodactyl/volumes/$uuid" 2>/dev/null | head -20; }
-  echo "--- wings"; tail -30 "$work/wings.log" 2>/dev/null; echo "--- install"; sudo sh -c 'tail -40 /var/log/pterodactyl/install/*.log' 2>/dev/null
+  echo "FAIL $kind: $*"
+  [ -z "$uuid" ] || { echo "--- server"; docker logs "$uuid" 2>&1 | tail -40; sudo ls -la "/var/lib/$kind/volumes/$uuid" 2>/dev/null | head -20; }
+  echo "--- wings"; tail -30 "$work/wings.log" 2>/dev/null; echo "--- install"; sudo sh -c "tail -40 /var/log/$kind/install/*.log" 2>/dev/null
   echo "--- panel"; docker logs e2e-panel 2>&1 | tail -15; docker exec e2e-panel sh -c 'tail -c 3000 storage/logs/laravel-*.log' 2>/dev/null; cat "$work/last" 2>/dev/null; exit 1
 }
 cleanup() { [ -z "$wings" ] || sudo kill "$wings" 2>/dev/null; [ -z "$web" ] || kill "$web" 2>/dev/null; docker rm -f e2e-panel e2e-db e2e-redis ${uuid:-} >/dev/null 2>&1; sudo rm -rf "$work"; }
 trap cleanup EXIT; trap 'fail "line $LINENO: $BASH_COMMAND"' ERR
-ok() { echo "ok   panel: $*"; }
+ok() { echo "ok   $kind: $*"; }
 
 # --- slipway, a plugin, and a web server that stands in for the downloads and the store
 mkdir -p "$work/www/release" "$work/plugin"; cd "$work/plugin"
@@ -45,7 +52,11 @@ ship 1.0.0
 python3 -m http.server 9000 --bind 0.0.0.0 --directory "$work/www" >/dev/null 2>&1 & web=$!
 
 # --- the Panel
-db=$(random)
+if [ $kind = pelican ]; then
+  docker run -d --name e2e-panel -p 8000:80 -e APP_URL="$panel" -e BEHIND_PROXY=true -e APP_ENV=production -e APP_INSTALLED=true -e APP_KEY="base64:$(openssl rand -base64 32)" -e DB_CONNECTION=sqlite -e MAIL_MAILER=log "$panel_image" >/dev/null
+  login=login
+else
+login=auth/login; db=$(random)
 docker network create --subnet 10.77.0.0/24 e2e-panel >/dev/null # Wings wants 172.18.0.0/16
 docker run -d --name e2e-db --network e2e-panel -e MARIADB_PASSWORD="$db" -e MARIADB_RANDOM_ROOT_PASSWORD=yes -e MARIADB_DATABASE=panel -e MARIADB_USER=pterodactyl mariadb:11.4 >/dev/null
 docker run -d --name e2e-redis --network e2e-panel redis:7.4-alpine >/dev/null
@@ -53,12 +64,15 @@ for _ in $(seq 60); do docker exec e2e-db healthcheck.sh --connect --innodb_init
 docker run -d --name e2e-panel --network e2e-panel -p 8000:80 -e APP_URL="$panel" -e APP_ENV=production -e APP_ENVIRONMENT_ONLY=true -e APP_KEY="$(random)" -e HASHIDS_SALT="$(random)" \
   -e DB_HOST=e2e-db -e DB_PORT=3306 -e DB_DATABASE=panel -e DB_USERNAME=pterodactyl -e DB_PASSWORD="$db" -e CACHE_STORE=redis -e CACHE_DRIVER=redis -e SESSION_DRIVER=redis -e QUEUE_CONNECTION=redis -e REDIS_HOST=e2e-redis \
   -e MAIL_MAILER=log -e MAIL_FROM_ADDRESS=noreply@example.com -e APP_SERVICE_AUTHOR=noreply@example.com -e RECAPTCHA_ENABLED=false "$panel_image" >/dev/null
-for _ in $(seq 120); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$panel/auth/login")" = 200 ] && break; sleep 1; done
-[ "$(curl -s -o /dev/null -w '%{http_code}' "$panel/auth/login")" = 200 ] || fail "the Panel did not come up"
+fi
+for _ in $(seq 120); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$panel/$login")" = 200 ] && break; sleep 1; done
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$panel/$login")" = 200 ] || fail "the Panel did not come up"
 artisan() { docker exec e2e-panel php artisan "$@"; }
-artisan p:user:make --email=e2e@example.com --username=e2e --name-first=E --name-last=E --password="$(random)Aa1" --admin=1 >/dev/null
-artisan p:location:make --short=e2e --long=e2e >/dev/null
-artisan p:node:make --name=e2e --description=e2e --locationId=1 --fqdn="$ip" --public=1 --scheme=http --proxy=0 --maintenance=0 --maxMemory=4096 --overallocateMemory=0 --maxDisk=8192 --overallocateDisk=0 --uploadSize=100 --daemonListeningPort=8081 --daemonSFTPPort=2022 --daemonBase=/var/lib/pterodactyl/volumes >/dev/null
+names=(--name-first=E --name-last=E); node=(--locationId=1)
+if [ $kind = pelican ]; then names=(); node=(--maxCpu=0 --overallocateCpu=0 --daemonConnectingPort=8081 --daemonSFTPAlias=); fi
+artisan p:user:make --email=e2e@example.com --username=e2e "${names[@]}" --password="$(random)Aa1" --admin=1 >/dev/null
+[ $kind = pelican ] || artisan p:location:make --short=e2e --long=e2e >/dev/null
+artisan p:node:make --name=e2e --description=e2e "${node[@]}" --fqdn="$ip" --public=1 --scheme=http --proxy=0 --maintenance=0 --maxMemory=4096 --overallocateMemory=0 --maxDisk=8192 --overallocateDisk=0 --uploadSize=100 --daemonListeningPort=8081 --daemonSFTPPort=2022 --daemonBase=/var/lib/$kind/volumes >/dev/null
 
 # --- our egg, with only the download address changed to this test's own build
 python3 - "$root/deploy/pterodactyl-egg.json" "$work/egg.json" "http://$ip:9000/release" <<'P'
@@ -68,6 +82,16 @@ old = 'from="https://github.com/LuminaMinecraft/slipway/releases/download/${SLIP
 assert s.count(old) == 1; e["scripts"]["installation"]["script"] = s.replace(old, 'from="%s"' % sys.argv[3]); json.dump(e, open(sys.argv[2], "w"))
 P
 docker cp "$work/egg.json" e2e-panel:/tmp/egg.json >/dev/null; docker exec e2e-panel chmod 644 /tmp/egg.json
+if [ $kind = pelican ]; then
+artisan tinker --execute '
+$u = \App\Models\User::first();
+$egg = app(\App\Services\Eggs\Sharing\EggImporterService::class)->fromContent(file_get_contents("/tmp/egg.json"), \App\Enums\EggFormat::JSON);
+foreach ($egg->variables()->get() as $v) { if (in_array($v->env_variable, \App\Models\EggVariable::RESERVED_ENV_NAMES)) { echo "RESERVED ".$v->env_variable."\n"; } }
+$p = []; foreach (\App\Models\ApiKey::DEFAULT_RESOURCE_NAMES as $r) { $p[$r] = 3; }
+$k = app(\App\Services\Api\KeyCreationService::class)->setKeyType(2)->handle(["memo" => "e2e", "user_id" => $u->id, "allowed_ips" => [], "permissions" => $p]);
+$t = $u->createToken("e2e", []);
+echo "EGG ".$egg->id."\nAPP ".$k->identifier.$k->token."\nCLIENT ".$t->accessToken->identifier.$t->plainTextToken."\n";' > "$work/last" 2>&1
+else
 artisan tinker --execute '
 $u = \Pterodactyl\Models\User::first();
 $egg = app(\Pterodactyl\Services\Eggs\Sharing\EggImporterService::class)->handle(new \Illuminate\Http\UploadedFile("/tmp/egg.json", "egg.json", null, null, true), 1);
@@ -75,15 +99,16 @@ foreach ($egg->variables as $v) { if (in_array($v->env_variable, explode(",", \P
 $p = []; foreach (\Pterodactyl\Services\Acl\Api\AdminAcl::getResourceList() as $r) { $p["r_".$r] = 3; }
 $k = app(\Pterodactyl\Services\Api\KeyCreationService::class)->setKeyType(2)->handle(["memo" => "e2e", "user_id" => $u->id, "allowed_ips" => []], $p);
 echo "EGG ".$egg->id."\nAPP ".$k->identifier.decrypt($k->token)."\n"; $t = $u->createToken("e2e", []); echo "CLIENT ".$t->accessToken->identifier.$t->plainTextToken."\n";' > "$work/last" 2>&1
+fi
 egg=$(sed -n 's/^EGG //p' "$work/last"); app_key=$(sed -n 's/^APP //p' "$work/last"); client_key=$(sed -n 's/^CLIENT //p' "$work/last")
 [ -n "$egg" ] && [ -n "$app_key" ] && [ -n "$client_key" ] || fail "could not import the egg or create keys"
 ! grep -q RESERVED "$work/last" || fail "the egg uses a reserved variable name"
 ok "the Panel imported the egg"
 
 # --- Wings
-curl -fsSL -o "$work/wings" "https://github.com/pterodactyl/wings/releases/download/$wings_version/wings_linux_amd64"; echo "$wings_sha  $work/wings" | sha256sum -c - >/dev/null; chmod +x "$work/wings"
-sudo mkdir -p /etc/pterodactyl; artisan p:node:configuration 1 --format=yaml | sudo tee /etc/pterodactyl/config.yml >/dev/null
-sudo "$work/wings" --config /etc/pterodactyl/config.yml > "$work/wings.log" 2>&1 & sleep 2; wings=$(pgrep -f "^$work/wings" | head -1 || true); [ -n "$wings" ] || fail "Wings stopped"
+curl -fsSL -o "$work/wings" "https://github.com/$wings_repo/releases/download/$wings_version/wings_linux_amd64"; echo "$wings_sha  $work/wings" | sha256sum -c - >/dev/null; chmod +x "$work/wings"
+sudo mkdir -p /etc/$kind; artisan p:node:configuration 1 --format=yaml | sudo tee /etc/$kind/config.yml >/dev/null
+sudo "$work/wings" --config /etc/$kind/config.yml > "$work/wings.log" 2>&1 & sleep 2; wings=$(pgrep -f "^$work/wings" | head -1 || true); [ -n "$wings" ] || fail "Wings stopped"
 for _ in $(seq 60); do curl -s -o /dev/null "http://$ip:8081/" && break; sleep 1; done; curl -s -o /dev/null "http://$ip:8081/" || fail "Wings did not come up"
 
 api() { # key, method, path, body
@@ -91,7 +116,7 @@ api() { # key, method, path, body
 api "$app_key" POST application/nodes/1/allocations "{\"ip\":\"$ip\",\"ports\":[\"25577\"]}"
 api "$app_key" GET application/nodes/1/allocations; alloc=$(jq -r '.data[0].attributes.id' "$work/last")
 api "$app_key" POST application/servers "{\"name\":\"e2e\",\"user\":1,\"egg\":$egg,\"docker_image\":\"ghcr.io/pterodactyl/yolks:java_21\",\"startup\":\"./slipway run\",\"environment\":{\"SLIPWAY_STORE\":\"http://$ip:9000/store\",\"SLIPWAY_PUBLIC_KEY\":\"$pub\",\"SLIPWAY_PLUGIN\":\"probe\",\"SLIPWAY_CHANNEL\":\"stable\",\"SLIPWAY_VERSION\":\"test\"},\"limits\":{\"memory\":1024,\"swap\":0,\"disk\":2048,\"io\":500,\"cpu\":0},\"feature_limits\":{\"databases\":0,\"allocations\":0,\"backups\":0},\"allocation\":{\"default\":$alloc}}"
-uuid=$(jq -r .attributes.uuid "$work/last"); id=$(jq -r .attributes.identifier "$work/last"); files=/var/lib/pterodactyl/volumes/$uuid
+uuid=$(jq -r .attributes.uuid "$work/last"); id=$(jq -r .attributes.identifier "$work/last"); files=/var/lib/$kind/volumes/$uuid
 for _ in $(seq 150); do api "$app_key" GET "application/servers/$(jq -r .attributes.id "$work/last")" ; [ "$(jq -r .attributes.container.installed "$work/last")" = 1 ] && break; sleep 2; done
 [ "$(jq -r .attributes.container.installed "$work/last")" = 1 ] || fail "the server was not installed"
 sudo test -x "$files/slipway" && sudo test -s "$files/velocity.jar" || fail "the install script left files out"
