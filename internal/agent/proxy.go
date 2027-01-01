@@ -187,15 +187,29 @@ func dialApp(ctx context.Context, network, addr string) (net.Conn, error) {
 	return c, err
 }
 
+var handedOut = struct {
+	sync.Mutex
+	ports map[int]bool
+}{ports: map[int]bool{}}
+
 // freePort finds an unused loopback port below the range that systems hand out to outgoing
 // connections. A port from that range could be taken again before a slow app gets to open it,
 // and a good release would be blamed.
 func freePort() (int, error) {
+	handedOut.Lock()
+	defer handedOut.Unlock()
+	if len(handedOut.ports) > 5000 {
+		handedOut.ports = map[int]bool{}
+	}
 	var err error
-	for range 100 {
+	for range 1000 {
 		port := 20000 + rand.IntN(10000)
+		if handedOut.ports[port] {
+			continue // somebody may still be about to open it
+		}
 		var ln net.Listener
 		if ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			handedOut.ports[port] = true
 			return port, ln.Close()
 		}
 	}
